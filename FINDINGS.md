@@ -3807,3 +3807,39 @@ strongest concrete lead, not a closed explanation.
 
 **Next**: tap the trunk immediately before and after its SPPF MaxPool (`expose_outputs.py`) and
 compare those two tensors, which tests the MaxPool lead inside the real graph instead of a proxy.
+
+### 55.16 Inside the real trunk: the conv feeding SPPF is exact, the three MaxPool outputs are ZERO
+
+Tapped the trunk at the SPPF boundary with `expose_outputs.py --names` (new option; the old
+`--match` only exposed Conv outputs). Golden regenerated from the **same** 7-output graph, EsAAC
+exit 0, one board run:
+
+| tap | kind | best cosine | verdict |
+| :--- | :--- | ---: | :--- |
+| `/model.9/cv1/act/Mul_output_0` | conv output **feeding** MaxPool | **0.99820620** (atom16) | **PASS** |
+| `/model.9/m/MaxPool_output_0` | MaxPool 1 | **all zero** | — |
+| `/model.9/m_1/MaxPool_output_0` | MaxPool 2 | **all zero** | — |
+| `/model.9/m_2/MaxPool_output_0` | MaxPool 3 | **all zero** | — |
+| `/model.15/…` P3 | downstream | 0.82349881 | FAIL |
+| `/model.18/…` P4 | downstream | 0.47508338 | FAIL |
+| `/model.21/…` P5 | downstream | −0.02843056 | FAIL |
+
+All three MaxPool buffers are `all_zero=1, maxabs=0.0000` — **not one byte written**. SPPF concatenates
+`cv1` with those three tensors, so every downstream feature map is built partly from zeros. That is a
+concrete mechanism for the trunk's downstream failure, and the last correct tensor is exactly the
+conv immediately before the first MaxPool.
+
+`probe_vision_infer` **refused the run** (`FAIL: at least one output is all-zero or non-finite`), and
+the cosine helper returned `nan` on the zero arrays. The non-degeneracy guard added after §54.5 is
+what stopped this from being reported as a set of low cosines.
+
+**Caveat that must travel with this result**: exposing the MaxPool tensors as graph outputs changes
+EsAAC's fusion (§55.4), so *the zeros themselves may be a tapping artifact* — the compiler may simply
+not materialise a surface it has fused away. Two facts are nonetheless independent of that caveat:
+the feeding conv is correct at 0.998, and the **isolated** MaxPool probes of §55.15 — which do not tap
+MaxPool itself, taking the output after a following conv — produce **non-zero but numerically wrong**
+results (0.47–0.69). Both point at MaxPool/PDP; neither alone is a closed proof.
+
+**Next**: run the trunk with only the *downstream* taps (no MaxPool outputs exposed) and compare the
+SPPF `Concat` output against golden. That tests whether the corruption is present when MaxPool is
+left fused, without the tapping confound.

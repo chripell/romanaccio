@@ -28,8 +28,11 @@ def main() -> int:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--in", dest="src", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--match", nargs="+", required=True,
+    p.add_argument("--match", nargs="+", required=False, default=[],
                    help="name fragments; every Conv output containing one is exposed")
+    p.add_argument("--names", nargs="+", default=[],
+                   help="exact tensor names to expose, regardless of producing op. Needed for "
+                        "non-conv taps such as MaxPool outputs.")
     p.add_argument("--max-outputs", type=int, default=10)
     p.add_argument("--report", type=Path, default=None)
     args = p.parse_args()
@@ -50,27 +53,34 @@ def main() -> int:
 
     existing = [o.name for o in m.graph.output]
     added = []
-    for n in m.graph.node:
-        if n.op_type != "Conv":
-            continue
-        name = n.output[0]
-        if name in existing:
-            continue
-        if not any(frag in (n.name or "") or frag in name for frag in args.match):
-            continue
+
+    def expose(name: str, node_name: str):
+        if name in existing or any(a["name"] == name for a in added):
+            return
         if name not in shapes:
             print(f"  skip {name}: no inferred shape")
-            continue
+            return
         if len(existing) + len(added) >= args.max_outputs:
             print(f"  stop at --max-outputs {args.max_outputs}")
-            break
+            return
         dims, et = shapes[name]
         vi = m.graph.output.add()
         vi.name = name
         vi.type.tensor_type.elem_type = et
         for d in dims:
             vi.type.tensor_type.shape.dim.add().dim_value = d
-        added.append({"name": name, "shape": dims, "node": n.name})
+        added.append({"name": name, "shape": dims, "node": node_name})
+
+    for want in args.names:
+        producer = next((n.name for n in m.graph.node if want in n.output), "(input/initializer)")
+        expose(want, producer)
+    for n in m.graph.node:
+        if n.op_type != "Conv":
+            continue
+        name = n.output[0]
+        if not any(frag in (n.name or "") or frag in name for frag in args.match):
+            continue
+        expose(name, n.name)
 
     if not added:
         raise SystemExit("no Conv outputs matched; check --match fragments")
