@@ -5110,3 +5110,47 @@ dominates" concern was an artefact of measuring numpy.
 
 So: correctness solved (§71–§72), cost now favourable (§73), implementation outstanding. The head
 stays on the CPU until a rescaled head is built and its detections verified against the CPU head.
+
+---
+
+## 74. Affected-stage count measured: exactly FOUR middle 3×3 stages need the rescale
+
+Split the three remaining branches (`bisect_stages.py`) and compiled their middle stages. Each fed
+its own correct input, scored against ORT on that input. All compiles exit 0, `has no graph` = 0.
+
+| stage | shape | best atom | rel-L2 | max_abs | verdict |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| `b21_s1` (cv2 scale1) | 64×26×26 | 4 | 0.15244 | 10.91 | **FAIL** |
+| `c31_s1` (cv3 scale1, §68) | 80×26×26 | 4 | 0.39609 | 116.13 | **FAIL** |
+| `b22_s1` (cv2 scale2) | 64×13×13 | 4 | 0.08677 | 5.49 | **FAIL** |
+| `b32_s1` (cv3 scale2) | 80×13×13 | 4 | 0.13692 | 15.50 | **FAIL** |
+
+Scale 0's middle stages are exact (§65 `st1` 1.9e-07), and every branch's **first** and **last** stage
+is exact (§68 `s0` 5.4e-04, `s2` 0.00000). So the affected set is **exactly the four middle 3×3 convs
+at scales 1 and 2** — the §73 upper bound of four is the actual count.
+
+### 74.1 Cost, now with every stage term measured except readback
+
+| stage | submit | host rescale+SiLU (§73) | sum |
+| :--- | ---: | ---: | ---: |
+| `b21_s1` | 0.179 | 0.1227 | 0.302 |
+| `c31_s1` | 0.179 | 0.1480 | 0.327 |
+| `b22_s1` | 0.179 | 0.0405 | 0.220 |
+| `b32_s1` | 0.179 | 0.0470 | 0.226 |
+| **total** | | | **1.075 ms** |
+
+Against the **414 ms** CPU head. Submit time is taken from the one measured stage (§72) and applied
+to the others, which is an assumption — the smaller grids should be no slower, but it is not four
+independent measurements.
+
+**Readback remains the only unmeasured term.** No rescaled head has been built end-to-end and no
+detection produced through it, so no end-to-end speed or accuracy claim is made.
+
+### 74.2 Implementation is now fully specified
+
+For each of the four stages: compile a **conv-only** loadable with weights and bias × 1/16, feed it
+the previous stage's output at **atom-4**, then on the host multiply by 16 and apply SiLU before
+passing to the next stage. Every other stage runs unchanged. The scale factor 1/16 is measured
+(§71: exact at 0.0625, failing at 0.125), and the host cost is measured (§73).
+
+Head stays on the CPU until that is built and its detections verified against the CPU head.
