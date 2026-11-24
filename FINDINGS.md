@@ -4159,3 +4159,25 @@ Both processes reported PASS, `dmesg` 0 Oops.
 everything: end-to-end detection is currently **~0.33 FPS**, not 108/198. The head is the bottleneck
 by three orders of magnitude and is the first thing Phase E optimisation must address — vectorising
 and threading the conv loops, or moving the head's convs to the NPU as separate loadables.
+
+### 58.3 Head optimisation: 3.02 s → 0.414 s (7.3×), numerics unchanged
+
+Rewrote the head's conv loop order from `co,h,w,ci,kh,kw` to **`co → ci → kh → kw → h → w`**:
+the weight becomes a hoisted scalar and the innermost loop is contiguous in **both** input and
+output, so it vectorises. Padding is handled by clamping the `w` range and skipping invalid rows
+once, instead of a branch per element. Output channels are independent → `#pragma omp parallel for`.
+
+| | before | after |
+| :--- | ---: | ---: |
+| head wall (P550) | 3.02 s | **0.414 s** |
+| box distance | 1.71e-14 | **1.71e-14** |
+| cls distance | 7.59e-12 | **7.59e-12** |
+| detections | 6 | **6, identical scores/boxes** |
+
+`user 1.577 s` vs `real 0.414 s` → ~3.8× from threading, the rest from locality/vectorisation.
+**Numerics bit-for-bit unchanged**, so this is a pure speed win, verified not assumed.
+
+End-to-end detection is now ≈ **8.18 ms NPU + 414 ms head ≈ 2.4 FPS** (was ~0.33). The head still
+dominates by ~50×. The structural fix is to compile the head's 18 convs as NPU loadables too — they
+are ordinary 3×3/1×1 convs, which §55.13 showed the NPU handles at ~1e-07 — leaving only DFL, decode
+and NMS on the host. That is the next Phase E step, not a further micro-optimisation of the CPU loop.

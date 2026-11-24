@@ -19,32 +19,46 @@ namespace {
 void fail(std::string *err, const std::string &m) { if (err) *err = m; }
 
 // NCHW conv, stride 1, symmetric padding p = k/2. Bias optional. SiLU applied when asked.
+//
+// Loop order is co -> ci -> kh -> kw -> h -> w so the weight is a hoisted scalar and the innermost
+// loop is contiguous in BOTH input and output, which the compiler can vectorise. The earlier
+// co,h,w,ci,kh,kw order re-derived the bounds per element and strided the input; it cost 3.02 s per
+// frame on the P550 (§56.4). Padding is handled by clamping the w range and skipping invalid rows
+// once, not by a branch inside the inner loop. Output channels are independent, so they parallelise.
 void conv(const float *in, int Ci, int H, int W, const HeadTensor &wt, const HeadTensor *bt,
           bool silu, std::vector<float> &out) {
     const int Co = wt.d0, k = wt.d2, p = k / 2;
     out.assign(static_cast<size_t>(Co) * H * W, 0.0f);
     const float *wp = wt.data.data();
     const float *bp = bt ? bt->data.data() : nullptr;
+    const size_t plane = static_cast<size_t>(H) * W;
+
+#pragma omp parallel for schedule(static)
     for (int co = 0; co < Co; ++co) {
-        for (int h = 0; h < H; ++h) {
-            for (int w = 0; w < W; ++w) {
-                float acc = bp ? bp[co] : 0.0f;
-                for (int ci = 0; ci < Ci; ++ci) {
-                    for (int kh = 0; kh < k; ++kh) {
-                        const int ih = h + kh - p;
-                        if (ih < 0 || ih >= H) continue;
-                        for (int kw = 0; kw < k; ++kw) {
-                            const int iw = w + kw - p;
-                            if (iw < 0 || iw >= W) continue;
-                            acc += in[(static_cast<size_t>(ci) * H + ih) * W + iw] *
-                                   wp[((static_cast<size_t>(co) * Ci + ci) * k + kh) * k + kw];
-                        }
+        float *o = out.data() + static_cast<size_t>(co) * plane;
+        const float b = bp ? bp[co] : 0.0f;
+        for (size_t i = 0; i < plane; ++i) o[i] = b;
+        for (int ci = 0; ci < Ci; ++ci) {
+            const float *wci = wp + (static_cast<size_t>(co) * Ci + ci) * k * k;
+            const float *inci = in + static_cast<size_t>(ci) * plane;
+            for (int kh = 0; kh < k; ++kh) {
+                const int hoff = kh - p;
+                const int hlo = std::max(0, -hoff), hhi = std::min(H, H - hoff);
+                for (int kw = 0; kw < k; ++kw) {
+                    const float wv = wci[kh * k + kw];
+                    const int woff = kw - p;
+                    const int wlo = std::max(0, -woff), whi = std::min(W, W - woff);
+                    if (wlo >= whi) continue;
+                    for (int h = hlo; h < hhi; ++h) {
+                        const float *src = inci + static_cast<size_t>(h + hoff) * W + woff;
+                        float *dst = o + static_cast<size_t>(h) * W;
+                        for (int w = wlo; w < whi; ++w) dst[w] += wv * src[w];
                     }
                 }
-                if (silu) acc = acc / (1.0f + std::exp(-acc));
-                out[(static_cast<size_t>(co) * H + h) * W + w] = acc;
             }
         }
+        if (silu)
+            for (size_t i = 0; i < plane; ++i) o[i] = o[i] / (1.0f + std::exp(-o[i]));
     }
 }
 
