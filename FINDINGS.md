@@ -3202,3 +3202,76 @@ frontend cannot handle a second runtime input at all, regardless of op or shape.
 Where two activations are needed, the **host concatenates them along channel** and the island
 `Split`s internally — which is already proven to work, since the compiled trunks contain `Split`
 nodes. Do not design islands with multiple graph inputs.
+
+---
+
+## 54. Vision Phase B — INT8 Compiles but Wedges the Driver; AddOp Requires Equal Scales
+
+Measured 2026-11-24 on `roma` + `simulator`, continuing `src/yolo26/PLAN.md`. Tools:
+`src/DeepSeek-V2-Lite/make_quant_table.py` (extended), `src/yolo26/bakeoff/*`.
+
+### 54.1 Calibration now uses the golden's own inputs
+
+`make_quant_table.py` gained `--inputs-from-npz`: it calibrates on the **exact preprocessed tensors
+stored in the Phase A golden** instead of random normal. For a vision graph the deployed input is a
+letterboxed [0,1] image, nothing like unit-normal, and §46 established that activation-boundary
+calibration decides accuracy. Reading the golden's `*_input` arrays means calibration and reference
+cannot drift apart, with no duplicated preprocessing.
+
+### 54.2 New constraint: elementwise Add requires identical operand scales
+
+First INT8 compile aborted:
+
+```
+dla_feature_pass.cc:710] Check failed: std::fabs(scale0-scale1) < epsilon
+  scale0 != scale1 in AddOp, scale0 = 0.227261, scale1 = 0.230581, in /model.2/m.0/Add
+```
+
+The SDP adds two int8 streams directly, so residual branches must share one scale. Added
+`--unify-eltwise OPS`, which groups operands transitively (union-find) and widens each group to its
+**maximum** threshold — widening never clips, narrowing would.
+
+**Important subtlety:** unifying `Add,Sub` alone did **not** fix `/model.2/m.0/Add` (identical
+0.227261/0.230581 failure), while `Add,Sub,Concat` **did** compile (28 blobs widened vs 6). The
+compiler's AddOp operands are **post-fusion** tensors, so ONNX-level operand matching is only
+approximate; the Concat groups happened to cover the pair the compiler actually adds. Do not assume
+an ONNX-node-level scale pass is sufficient.
+
+### 54.3 INT8 compiles cleanly — and then hangs the driver
+
+`EsAAC --quant-stats=table_int8_unified.json`: **exit 0**, `has no graph` count **0**,
+loadable **3,761,824 B vs 6,138,560 B FP16** (1.63× smaller).
+
+Running it wedges the NPU:
+
+```
+[NPU][DRIVER][ERROR](setup_hw_desc_src:539) setup_hw_desc_src, 539, invalid input c0
+[NPU][DRIVER][ERROR](edma_tensor_unfold:904) cnt: -22 desc_num: 1
+```
+
+`es_run_model` never returns (killed after 225 s). **The wedge is not confined to the bad model**:
+afterwards the *known-good FP16 trunk* also hung, so the driver state was corrupted globally.
+`kill -9` cleared the processes but not the driver; a **reboot was required** (QWEN.md pre-authorizes
+this after NPU driver faults).
+
+Cause **not yet isolated**. It is not the declared data types — the vendor YOLOv3 table uses the same
+`input_data_type: ["int8"]` / `output_data_type: ["int8", ...]` and its loadable runs fine. Candidates
+still open: the widened-scale configuration producing an invalid EDMA descriptor, or INT8 channel
+alignment on a 3-channel input.
+
+### 54.4 Board recovery verified, and a staging gotcha
+
+After reboot: vendor anchor **15.9611 ms / 62.65 FPS**, and our FP16 trunk **2.8672 ms / 348.77 FPS**
+— both healthy, no Oops.
+
+**`/tmp` on `roma` is wiped by reboot.** The first post-reboot load attempts failed with
+`0xA00F6003` simply because the scp'd `.model` files were gone, which looks like a driver error but
+is file-not-found. Stage loadables under a persistent path (`~/vision_work/`), not `/tmp`.
+
+### 54.5 Status
+
+Phase B is **partially complete**: FP16 path compiles, loads and runs; the INT8 path compiles but is
+**blocked at submit**. The `eswin-sim` differential against the Phase A golden has not been run yet,
+so **no accuracy claim is made for either precision**. Next: isolate the INT8 EDMA failure (try
+per-tensor weights, narrower unification, and an INT8 compile of the vendor-shaped graph as a
+control), then run the differential.

@@ -77,8 +77,16 @@ def expose_intermediates(model: onnx.ModelProto) -> onnx.ModelProto:
     return m
 
 
-def calibrate(model: onnx.ModelProto, input_name: str, shape, samples: int, seed: int):
-    """Runs the model over random inputs and returns absmax per named tensor."""
+def calibrate(model: onnx.ModelProto, input_name: str, shape, samples: int, seed: int,
+              real_inputs: list | None = None):
+    """Runs the model over calibration inputs and returns absmax per named tensor.
+
+    With `real_inputs`, uses those exact tensors instead of random normal. This matters: for a
+    vision graph the deployed input is a letterboxed [0,1] image, nothing like unit-normal, and
+    FINDINGS §46 showed activation-boundary calibration -- not weight precision -- is what decides
+    accuracy. Passing the golden's own stored inputs guarantees the calibration distribution is
+    identical to the reference's, with no duplicated preprocessing to drift.
+    """
     m = expose_intermediates(model)
     m = shape_inference.infer_shapes(m)
     so = ort.SessionOptions()
@@ -90,9 +98,15 @@ def calibrate(model: onnx.ModelProto, input_name: str, shape, samples: int, seed
     rng = np.random.default_rng(seed)
     peaks = {n: 0.0 for n in out_names}
     input_peak = 0.0
-    for _ in range(samples):
+    if real_inputs:
+        feed = real_inputs
+    else:
         # Unit-normal, matching post-RMSNorm hidden states entering an expert FFN.
-        x = rng.standard_normal(shape).astype(np.float32)
+        feed = [rng.standard_normal(shape).astype(np.float32) for _ in range(samples)]
+    for x in feed:
+        x = np.ascontiguousarray(np.asarray(x, dtype=np.float32))
+        if tuple(x.shape) != tuple(shape):
+            raise SystemExit(f"calibration input shape {x.shape} != graph input {shape}")
         input_peak = max(input_peak, float(np.max(np.abs(x.astype(np.float64)))))
         for name, value in zip(out_names, sess.run(out_names, {input_name: x})):
             v = float(np.max(np.abs(np.asarray(value, dtype=np.float64))))
@@ -105,10 +119,60 @@ def calibrate(model: onnx.ModelProto, input_name: str, shape, samples: int, seed
     return peaks
 
 
+def unify_eltwise_scales(model: onnx.ModelProto, blob_info: dict,
+                         ops=("Add", "Sub")) -> list[str]:
+    """Force equal thresholds on the operands of elementwise ops.
+
+    EsAAC's DLA feature pass asserts `fabs(scale0-scale1) < epsilon` for AddOp — the SDP adds two
+    int8 streams directly, so residual branches must share one scale. Measured failure:
+    `/model.2/m.0/Add` with scale0 0.227261 vs scale1 0.230581.
+
+    Operands are grouped transitively (union-find) and every member takes the group's MAX
+    threshold: widening never clips, narrowing would. Costs a little precision on the
+    smaller-range branch, which is the correct trade for a residual add.
+    """
+    parent: dict[str, str] = {}
+
+    def find(x):
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[ra] = rb
+
+    for n in model.graph.node:
+        if n.op_type in ops:
+            ins = [i for i in n.input if i and i in blob_info]
+            for other in ins[1:]:
+                union(ins[0], other)
+
+    groups: dict[str, list[str]] = {}
+    for name in list(parent):
+        groups.setdefault(find(name), []).append(name)
+
+    changed = []
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        peak = max(blob_info[m]["threshold"] for m in members)
+        for m in members:
+            if blob_info[m]["threshold"] != peak:
+                changed.append(m)
+            blob_info[m] = {"int8_step": peak / 127.0, "int16_step": peak / 32767.0,
+                            "max": peak, "threshold": peak}
+    return changed
+
+
 def build_table(model: onnx.ModelProto, peaks, dtype: str = "int8",
                 activations_from: dict | None = None,
                 merge_max: dict | None = None,
-                quant_method: str = "per_channel") -> dict:
+                quant_method: str = "per_channel",
+                unify_ops: tuple = ()) -> dict:
     g = model.graph
     input_names = [i.name for i in g.input]
     output_names = [o.name for o in g.output]
@@ -176,6 +240,11 @@ def build_table(model: onnx.ModelProto, peaks, dtype: str = "int8",
         print(f"  widened to the reference maximum: "
               f"{', '.join(sorted(widened)) if widened else '(none)'}")
 
+    if unify_ops:
+        changed = unify_eltwise_scales(model, blob_info, ops=unify_ops)
+        print(f"  unified elementwise scales ({'/'.join(unify_ops)}): "
+              f"{len(changed)} blobs widened to their group maximum")
+
     node_info = {}
     for node in g.node:
         entry = dict(NODE_TEMPLATE)
@@ -204,6 +273,13 @@ def main() -> int:
     p.add_argument("-o", "--output", type=Path, default=Path("table.json"))
     p.add_argument("--samples", type=int, default=8, help="calibration runs (default 8)")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--inputs-from-npz", type=Path, default=None,
+                   help="Calibrate on real input tensors stored in this .npz instead of random "
+                        "normal. Point it at a golden file produced by make_golden.py: its "
+                        "'*_input' arrays are the exact preprocessed tensors the reference used, "
+                        "so calibration and reference cannot drift apart.")
+    p.add_argument("--input-key-match", default="_input",
+                   help="substring selecting input arrays inside --inputs-from-npz")
     p.add_argument("--activations-from", type=Path, default=None,
                    help="Take activation thresholds from this existing table instead of this "
                         "model's own calibration, keeping this model's weight thresholds. Use "
@@ -222,6 +298,10 @@ def main() -> int:
                         "scales from the actual weight data, which leaves a weight-dependent "
                         "requant shift in the compiled command stream and so pins a loadable to "
                         "one expert; per_tensor is what lets a whole layer share one loadable.")
+    p.add_argument("--unify-eltwise", default="",
+                   help="comma-separated ops whose operands must share one scale, e.g. 'Add,Sub' "
+                        "or 'Add,Sub,Concat'. EsAAC asserts equal scales for AddOp; widening to "
+                        "the group max avoids clipping. Needed for CNN residual graphs.")
     args = p.parse_args()
 
     model = onnx.load(str(args.onnx_model))
@@ -233,9 +313,19 @@ def main() -> int:
     if any(s <= 0 for s in shape):
         raise SystemExit(f"input shape must be static for EsAAC, got {shape}")
 
-    print(f"calibrating {args.onnx_model.name}: input '{in_name}' shape {shape}, "
-          f"{args.samples} samples")
-    peaks = calibrate(model, in_name, shape, args.samples, args.seed)
+    real_inputs = None
+    if args.inputs_from_npz:
+        z = np.load(args.inputs_from_npz)
+        keys = sorted(k for k in z.files if args.input_key_match in k)
+        if not keys:
+            raise SystemExit(f"no arrays matching '{args.input_key_match}' in {args.inputs_from_npz}")
+        real_inputs = [z[k] for k in keys]
+        print(f"calibrating {args.onnx_model.name}: input '{in_name}' shape {shape}, "
+              f"{len(real_inputs)} REAL inputs from {args.inputs_from_npz.name}")
+    else:
+        print(f"calibrating {args.onnx_model.name}: input '{in_name}' shape {shape}, "
+              f"{args.samples} random-normal samples (proxy -- prefer --inputs-from-npz)")
+    peaks = calibrate(model, in_name, shape, args.samples, args.seed, real_inputs=real_inputs)
 
     ref_table = None
     if args.activations_from:
@@ -253,7 +343,8 @@ def main() -> int:
         print(f"merge-max references: {', '.join(p.name for p in args.merge_max)}")
 
     table = build_table(model, peaks, activations_from=ref_table, merge_max=merged,
-                        quant_method=args.quant_method)
+                        quant_method=args.quant_method,
+                        unify_ops=tuple(o.strip() for o in args.unify_eltwise.split(",") if o.strip()))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(table, indent=2))
 
