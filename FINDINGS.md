@@ -4092,3 +4092,16 @@ Clocks confirmed at the hazard point before running: both `51c00000.eswin-npu` a
 (51,200 across 16 seeds for LFM2.5). This is **"no events observed at this sample size on these three
 geometries"**, not proof of immunity. It does not cover INT8/W16A16 vision builds, other resolutions,
 or the segmentation proto geometries. Re-run per new geometry — immunity is per-geometry.
+
+**Strengthened sweep** (the 384/die sample above was thin, so it was enlarged rather than left as the
+claim): **64 seeds × 32 repeats × 3 loadables = 6,144 submits per die**, 12,288 total, still at
+1.50 GHz on both dies, outputs re-primed each submit.
+
+| die | result | wall |
+| :--- | :--- | ---: |
+| Die 0 | **0 / 6,144 failures — PASS** | 24.6 s |
+| Die 1 | **0 / 6,144 failures — PASS** | 27.9 s |
+
+`dmesg` still 0 Oops and 0 NPU driver errors. The narrow-scope caveat stands (FP16 convs at 416 on
+these three geometries only), but the sample is now within an order of magnitude of the LFM2.5
+16-seed sweep rather than two.
