@@ -3766,3 +3766,44 @@ therefore a chain **with a Concat or a Resize** inserted, not a deeper conv chai
 
 Reproduce: `make_chain.py --layers 1|2|4 [--silu]`, compile, `npz_to_bins.py export --in-atom 4`,
 `probe_vision_infer`, compare as NCHW.
+
+### 55.15 Op probes: Concat is exact, Resize will not compile, **MaxPool mis-computes**
+
+`bakeoff/make_op_probe.py` inserts one non-conv op between convs. All inputs staged as contiguous
+atom-4, outputs scored as NCHW and against atom {4,8,16}; goldens from ORT on the identical graph.
+
+| probe | compile | best cosine | distance | verdict |
+| :--- | :--- | ---: | ---: | :--- |
+| conv chain ×1/×2/×4, +SiLU (§55.14) | exit 0 | 0.99999975–91 | ~1e-07 | **PASS** |
+| **Concat of two INTERNAL conv outputs** | exit 0 | **0.99999978** | **2.19e-07** | **PASS** |
+| Concat consuming the **graph input** twice | **SIGSEGV 139** | — | — | cannot compile |
+| **Split** (+rejoin) | **SIGSEGV 139** | — | — | cannot compile |
+| **Resize ×2 up** | **abort 134** | — | — | cannot compile |
+| **Resize ×0.5 down** | **abort 134** | — | — | cannot compile |
+| **MaxPool 3×3 s1** | exit 0 | 0.54131916 | 4.59e-01 | **FAIL** |
+| **MaxPool 5×5 s1** (SPPF geometry) | exit 0 | 0.64706620 | 3.53e-01 | **FAIL** |
+| **MaxPool 2×2 s2** | exit 0 | 0.47302227 | 5.27e-01 | **FAIL** |
+| **MaxPool 3×3 s2** | exit 0 | 0.51175877 | 4.88e-01 | **FAIL** |
+| MaxPool 5×5 s1, **NCHW input** | exit 0 | 0.69491935 | 3.05e-01 | **FAIL** |
+| MaxPool 3×3 s2, **NCHW input** | exit 0 | 0.54931835 | 4.51e-01 | **FAIL** |
+
+**Resize's abort is a channel-atom constraint**, not a shape bug:
+`updateAlignedShapePass.cc:997] Check failed: C0 == 1 || C0 == N_FORMAT_C0 / factor   C0 = 4`.
+So Resize demands a specific atom width; C0=4 is rejected at both scale factors.
+
+**Concat is exact when its operands are internal.** The SIGSEGV variant fed the *graph input* to two
+consumers, consistent with the known "second dynamic input" frontend limitation — so that crash is a
+graph-shape restriction, not a Concat defect.
+
+**MaxPool is the failing op.** It compiles cleanly and produces finite, non-degenerate output, but
+matches its golden at only 0.47–0.69 across four kernel/stride combinations and **both** input
+layouts. Conv chains and Concat are exact to ~2e-07 in the same harness, so this is specific to
+MaxPool (PDP), not a general input-convention or accumulation problem.
+
+**Caveat, stated rather than smoothed over:** the trunk's P3 sits *downstream* of SPPF's MaxPool yet
+passes at 0.99821. So "MaxPool is broken" does not by itself explain the trunk's P3-passes/P4-P5-fail
+pattern; the trunk's SPPF may be lowered differently from these isolated probes. MaxPool is now the
+strongest concrete lead, not a closed explanation.
+
+**Next**: tap the trunk immediately before and after its SPPF MaxPool (`expose_outputs.py`) and
+compare those two tensors, which tests the MaxPool lead inside the real graph instead of a proxy.
