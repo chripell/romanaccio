@@ -103,8 +103,9 @@ Manifest read_manifest(const std::string &path) {
             OutSpec o;
             std::string kw;
             ss >> o.name >> o.path >> o.C >> o.H >> o.W >> kw >> o.from >> kw >> o.atom;
-            if (kw != "atom" || o.from.empty() || o.atom <= 0) {
-                std::printf("FAIL: chain needs 'from SRC atom A', got '%s'\n", line.c_str());
+            if (kw != "atom" || o.from.empty() || o.atom < 0) {
+                std::printf("FAIL: chain needs 'from SRC atom A' (A=0 means plain NCHW), "
+                            "got '%s'\n", line.c_str());
                 std::exit(1);
             }
             m.outs.push_back(o);
@@ -131,7 +132,7 @@ Manifest read_manifest(const std::string &path) {
                         "supported\n", o.name.c_str(), o.from.c_str());
             std::exit(1);
         }
-        if (src->C % o.atom) {
+        if (o.atom > 0 && src->C % o.atom) {
             std::printf("FAIL: chain %s atom %d does not divide source C=%d\n",
                         o.name.c_str(), o.atom, src->C);
             std::exit(1);
@@ -349,7 +350,10 @@ int main(int argc, char **argv) {
             const uint16_t *sp = static_cast<const uint16_t *>(src->va);
             const size_t n = src->spec->bytes() / 2;
             std::vector<uint16_t> v(sp, sp + n);
-            v = to_atoms(v, src->spec->C, src->spec->H, src->spec->W, o.atom);
+            // atom 0 = feed the source's plain NCHW straight through. The required input layout
+            // depends on Ci, not just the kernel: a 3x3 s1 p1 conv wants atom-4 at Ci=64 but
+            // plain NCHW at Ci=128/256/512 (FINDINGS §67).
+            if (o.atom > 0) v = to_atoms(v, src->spec->C, src->spec->H, src->spec->W, o.atom);
             std::memcpy(L.iva, v.data(), L.ibytes);
             drv.mem_flush_cache(L.ifd);   // write-back before submit (HW-02)
             std::memset(L.va, 0, kEntrySize);

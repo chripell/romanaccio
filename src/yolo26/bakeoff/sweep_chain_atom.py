@@ -25,7 +25,7 @@ def main() -> int:
     for i, (C, HW, src) in SCALES.items():
         ref = np.fromfile(w / f"ref_{a.branch}_{i}.bin", dtype=np.float16).astype(np.float64)
         for A in a.atoms:
-            if C % A:
+            if A and C % A:
                 continue
             with tempfile.TemporaryDirectory() as td:
                 td = Path(td)

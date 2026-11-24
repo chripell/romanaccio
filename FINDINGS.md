@@ -4814,3 +4814,56 @@ per-element logit error.
 - Phase M's accuracy gate is **NOT met**. Next probe: why Ci=128/256 branch convs degrade when
   Ci=64 does not, with staging already ruled out.
 - Telemetry, DSP mask matmul and the HW-01 sweep for new geometries are untouched.
+
+---
+
+## 67. The input-atom rule is NOT universal — it flips with Ci, and the head residual is not layout
+
+Bisecting §66's Ci-dependent head error produced two results, one of which **corrects §55.13/§65**.
+
+### 67.1 A single 3×3 conv wants NCHW at large Ci, atom-4 at small Ci
+
+Same kernel (3×3, s1, p1) throughout; only Ci differs. Random weights, golden from ORT on the same
+input (`bakeoff/probe_conv_ci.py`):
+
+| graph | Ci | Co | grid | **atom 0 (NCHW)** | atom 4 | atom 16 |
+| :--- | ---: | ---: | :--- | :--- | :--- | :--- |
+| `k3_c64` (§65) | 64 | 64 | 52² | 0.322 FAIL | **7.8e-08 PASS** | — |
+| `bigci128_co256_hw13` | 128 | 256 | 13² | **4.0e-04 PASS** | 0.867 FAIL | 0.887 FAIL |
+| `bigci256_co256_hw13` | 256 | 256 | 13² | **3.9e-04 PASS** | 0.629 FAIL | 0.660 FAIL |
+| `bigci512_co256_hw13` | 512 | 256 | 13² | **4.0e-04 PASS** | 0.497 FAIL | 0.534 FAIL |
+| `bigci512_co64_hw52` | 512 | 64 | 52² | **3.7e-04 PASS** | 1.135 FAIL | 1.183 FAIL |
+
+(rel-L2 shown; every NCHW row is cos 0.99999992+.)
+
+**So "multi-channel conv input must be atom-4" is wrong as a general rule.** It holds for the
+Ci ≤ 64 dense convs it was derived on and **inverts** at Ci ≥ 128. The required layout is a property
+of how EsAAC lowered that particular graph, not of the kernel shape. Treat it as **per-loadable and
+must be measured**, never assumed from the kernel.
+
+### 67.2 But that does not explain the head residual
+
+The obvious prediction — feed the Ci=128/256 head branches plain NCHW — was tested and **fails**:
+
+| scale | Ci | atom 0 | atom 4 |
+| :--- | ---: | ---: | ---: |
+| 1 | 128 | 0.21269 | **0.12424** |
+| 2 | 256 | 0.16356 | **0.03455** |
+
+(rel-L2 vs ORT on the same NPU trunk map; atom-4 is better at both, and neither passes.)
+
+So the real branches genuinely prefer atom-4 while the synthetic single convs of the same Ci prefer
+NCHW. **Ci alone is not the discriminator.** The remaining structural difference is that the
+branches are **three fused convs with SiLU**, whereas every exact large-Ci probe is a **single
+conv**. Fusion/depth is now the leading suspect, not input channels.
+
+`chain ... atom 0` is supported as of this section (0 = pass the source's NCHW straight through).
+
+### 67.3 Next probe, and what is still not done
+
+Compile the **individual stages** of `br_cv3.1` (Ci=128) — stage 0 alone, then 0+1 — and score each
+against ORT fed that stage's correct input. That separates "first conv at Ci=128" from "EsAAC's
+fusion of the three". The scale-0 stage loadables (`st0/st1/st2`) already exist and are exact, so
+the comparison is like-for-like.
+
+Head still on the CPU; §66's status is unchanged. Nothing in the shipped path was modified.

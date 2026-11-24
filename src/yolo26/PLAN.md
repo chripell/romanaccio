@@ -719,8 +719,15 @@ stays on the CPU; nothing was re-placed.**
       result exactly, and trunk maps are byte-identical across runs. Head convs cost **~2.5 ms**.
 - [ ] **Re-place the head — BLOCKED on a new residual.** Against ORT fed the *same* NPU trunk map,
       scale 0 (Ci=64) is exact (rel-L2 6.5e-04) but scale 1 (Ci=128) is **12.4%** with **39.2**
-      max logit error, and scale 2 (Ci=256) 3.5%. An atom sweep {4,8,16,32,64} makes it worse, so
-      staging is ruled out. The TV detection is lost entirely. Diagnose the Ci-dependence first.
+      max logit error, and scale 2 (Ci=256) 3.5%. The TV detection is lost entirely.
+- [x] **Bisected the Ci hypothesis (§67) — it is not Ci.** Single 3×3 convs at Ci=128/256/512 are
+      exact with **plain NCHW** and fail at atom-4, i.e. the atom rule *inverts* above Ci=64. But
+      feeding the real branches NCHW makes them **worse** (0.213 vs 0.124 at scale 1), so layout
+      does not explain the residual. `chain ... atom 0` is now supported.
+- [ ] **Next: fusion/depth, not channels.** Every exact large-Ci probe is a *single* conv; the
+      failing branches are *three fused convs + SiLU*. Compile `br_cv3.1` stage 0 alone, then 0+1,
+      and score each against ORT on that stage's correct input — like-for-like with the exact
+      scale-0 `st0/st1/st2`.
 - [ ] **Tighten the placement gate**: whole-tensor cosine ≤0.01 passed a tensor with 12% rel-L2 and
       39-unit logit error (§66.3). Anything feeding a sigmoid/softmax must be gated on **max_abs
       and rel-L2 against a reference on the same input**.
