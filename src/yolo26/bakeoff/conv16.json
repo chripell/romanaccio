@@ -1,0 +1,50 @@
+{
+  "node": "/model.16/conv/Conv",
+  "op": "Conv",
+  "out": "/run/host-wayland/simulator-ipc/yolo26_work/conv16.onnx",
+  "inputs": [
+    {
+      "name": "/model.15/cv2/act/Mul_output_0",
+      "shape": [
+        1,
+        64,
+        52,
+        52
+      ]
+    }
+  ],
+  "output": {
+    "name": "/model.16/conv/Conv_output_0",
+    "shape": [
+      1,
+      64,
+      26,
+      26
+    ]
+  },
+  "attrs": {
+    "dilations": [
+      1,
+      1
+    ],
+    "group": 1,
+    "kernel_shape": [
+      3,
+      3
+    ],
+    "pads": [
+      1,
+      1,
+      1,
+      1
+    ],
+    "strides": [
+      2,
+      2
+    ]
+  },
+  "initializers": [
+    "model.16.conv.weight",
+    "model.16.conv.bias"
+  ]
+}

@@ -1,0 +1,73 @@
+{
+  "src": "/run/host-wayland/simulator-ipc/yolo26_work/yolov8n_416_trunk.onnx",
+  "out": "/run/host-wayland/simulator-ipc/yolo26_work/yolov8n_416_tapped.onnx",
+  "outputs": [
+    {
+      "name": "/model.15/cv2/act/Mul_output_0",
+      "shape": [
+        1,
+        64,
+        52,
+        52
+      ]
+    },
+    {
+      "name": "/model.18/cv2/act/Mul_output_0",
+      "shape": [
+        1,
+        128,
+        26,
+        26
+      ]
+    },
+    {
+      "name": "/model.21/cv2/act/Mul_output_0",
+      "shape": [
+        1,
+        256,
+        13,
+        13
+      ]
+    },
+    {
+      "name": "/model.16/conv/Conv_output_0",
+      "shape": [
+        1,
+        64,
+        26,
+        26
+      ]
+    },
+    {
+      "name": "/model.19/conv/Conv_output_0",
+      "shape": [
+        1,
+        128,
+        13,
+        13
+      ]
+    }
+  ],
+  "added": [
+    {
+      "name": "/model.16/conv/Conv_output_0",
+      "shape": [
+        1,
+        64,
+        26,
+        26
+      ],
+      "node": "/model.16/conv/Conv"
+    },
+    {
+      "name": "/model.19/conv/Conv_output_0",
+      "shape": [
+        1,
+        128,
+        13,
+        13
+      ],
+      "node": "/model.19/conv/Conv"
+    }
+  ]
+}
