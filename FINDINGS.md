@@ -4212,3 +4212,29 @@ which is a hint worth following rather than a conclusion.
 Also fixed a real robustness gap found here: `vision_session` did not check that the dump
 `ofstream` opened, so a missing `--out-dir` silently produced no files and looked like a transfer
 failure. It now reports and counts that as a failure.
+
+### 58.5 Narrowing the head-branch failure: 1×1 is exact, individual stages are exact
+
+Two suspects from §58.4 tested directly, both **cleared**:
+
+| probe | result |
+| :--- | :--- |
+| **1×1 conv**, C=64→64 @52×52, random weights, atom-4 input | **distance 0.0000e+00 — PASS** |
+| 3×3 conv, same geometry (control) | distance 0.0000e+00 — PASS |
+| **head `cv2.0` stage 0 alone** (3×3+SiLU, **real** weights) | **distance −2.22e-16 — PASS** |
+| **head `cv2.0` stage 1 alone** (3×3+SiLU, real weights, fed stage-0 golden) | **distance 0.0000e+00 — PASS** |
+| head `cv2.0` **all three stages** in one loadable | 0.80308 — **FAIL** (§58.4) |
+
+So **1×1 kernels are fine**, **real head weights are fine**, and **each stage is exact in isolation**.
+The failure appears only when the three stages are compiled into **one** loadable — the same family of
+effect as §55.18's multi-output finding, but along *depth* rather than across outputs.
+
+Note the passing chain probes of §55.14 used 2 and 4 convs with *random* 0.05-scaled weights and all
+3×3; this branch is 3 stages, real weights, ending in 1×1. The remaining discriminator is therefore
+the **specific stage combination**, not kernel size, weight scale, or stage count alone.
+
+**Next probe**: compile stages 0+1 together (two stages, real weights) and then 1+2, to find which
+adjacent pair breaks. That is a two-build bisect, not an open-ended search.
+
+**Status unchanged**: the NPU head is **not adopted**; the optimised CPU head (§58.3, 0.414 s,
+box 1.71e-14 / cls 7.59e-12) remains the correct path, and end-to-end detection is ~2.4 FPS.
