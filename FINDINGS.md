@@ -4653,3 +4653,109 @@ p50 **699 ms**, segment ~950 ms including 6 masks. Mask mAP unchanged at drop **
 
 `maskgeom.py` holds the RLE and letterbox-undo code and is imported by both the board server and
 `bakeoff/score_segm.py`, so the UI and the reported mAP cannot describe different masks.
+
+---
+
+## 65. Phase I SOLVED — there is no NPU conv divergence. Three harness bugs, zero hardware faults
+
+The "real-weight convs diverge on the NPU" problem that forced the head and proto onto the CPU
+(§58.4, §59, §61.1) **does not exist**. Every failing isolate was mis-fed or compared to a bad
+golden. With those corrected, all of them pass, including the full head branches.
+
+### 65.1 Mechanism 1 — double input atomization (the big one)
+
+Two conventions compose badly:
+- `npz_to_bins.py export --in-atom 4` writes the input **already** as `[C/A,H,W,A]`.
+- `vision_session` with `in_atom 4` applies that transform **itself**.
+
+The failing manifests (`v_k1`, `v_k3`, `v_st0`, `brm*`, `pa`, `cm_chain3*`) all said `in_atom 4`
+while pointing at `chain_a4in.bin` / `fm0_a4.bin` / `segp0_a4.bin` — **already staged**. The input
+was permuted twice.
+
+Decisive test (`bakeoff/probe_staging.py`, same loadable, four staging combinations, cosine scored
+independently in Python, separate golden/dump dirs):
+
+| input form | `in_atom` | cosine | distance | verdict |
+| :--- | ---: | ---: | ---: | :--- |
+| file verbatim | 0 | **0.99999992** | **7.77e-08** | **PASS** |
+| file verbatim | 4 | 0.32510521 | 6.75e-01 | FAIL ← reproduces §59's 0.32511 |
+| un-atomized | 4 | **0.99999992** | **7.77e-08** | **PASS** (positive control) |
+| un-atomized | 0 | 0.32223677 | 6.78e-01 | FAIL |
+| perturbed | 0 | 0.63869516 | 3.61e-01 | FAIL (negative control) |
+
+The tell was there all along: §55.13 quotes **0.17–0.44** as the *pre-fix* NCHW band, and §59's
+"actual" failures sat in exactly that band.
+
+### 65.2 Mechanism 2 — the atom width is kernel-dependent: 3×3 → 4, **1×1 → 16**
+
+`k1` (1×1, random weights) failed at every staging. An atom sweep on the NCHW form found:
+
+| atom | 4 | 8 | **16** | 32 | 64 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| cosine | 0.4243 | 0.5773 | **0.99999993** | 0.5824 | 0.4252 |
+
+**Confirmed on a held-out real-weight 1×1**: head stage `st2` with a corrected input scores
+**2.47e-08 at atom-16** and **0.2274 at atom-4**. So the rule is not specific to the synthetic probe.
+
+### 65.3 Mechanism 3 — a stale golden in the isolate chain
+
+`st1` failed at *every* atom width. Before calling that a hardware limit, the golden was checked
+(`bakeoff/verify_isolate_goldens.py`, ORT from each graph's declared input):
+
+| graph | ORT vs stored golden |
+| :--- | ---: |
+| k1, k3, chain3, st0 | 0.99999994 – 0.99999996 **OK** |
+| **st1** | **0.32721630 MISMATCH** |
+| **st2** | **0.75865514 MISMATCH** |
+
+The NPU's st1 output had scored **0.32724769** against that same stored file — agreeing with ORT's
+disagreement to four decimals. **The NPU was right and the golden was wrong.** `st1_gold.bin` on
+disk is not `ORT(st1, st0_gold)`. Rebuilt from the verified st0 golden:
+
+- `st1` with the corrected golden: **1.90e-07 PASS**
+- `st2` fed the corrected st1 output: **2.47e-08 PASS** (atom-16)
+- and `st2_gold.bin` matches ORT fed the *true* st1 output at **0.99999997** — so st2's golden was
+  built from the correct tensor, while the st1 file on disk had been replaced.
+
+### 65.4 Held-out prediction: all six head branches pass
+
+The mechanism predicts pass/fail on graphs it was not derived from. `br_cv2.0` is the very loadable
+§58.4 measured at **0.80308 FAIL**, which is what drove the head-on-CPU decision:
+
+| branch | §58.4 (mis-staged) | **now, correct staging** | distance |
+| :--- | ---: | ---: | ---: |
+| cv2.0 | 0.80308 FAIL | **0.99999978 PASS** | 2.18e-07 |
+| cv3.0 | 0.97528 FAIL | **0.99999994 PASS** | 5.80e-08 |
+| cv2.1 | 0.77684 FAIL | **0.99680825 PASS** | 3.19e-03 |
+| cv3.1 | 0.97842 FAIL | **0.99328128 PASS** | 6.72e-03 |
+| cv2.2 | 0.80542 FAIL | **0.99903266 PASS** | 9.67e-04 |
+| cv3.2 | 0.98668 FAIL | **0.99950873 PASS** | 4.91e-04 |
+
+`in_atom 4` on the same loadable reproduces **0.80307961** — §58.4's number exactly. The branch
+golden was independently verified against ORT at **0.99999997**, so this is not a golden artefact.
+
+**`proto_a` also passes: 1.33e-06** (§61.1 reported 0.42705). The Phase G blocker was the same bug.
+
+### 65.5 What this supersedes, and what it does not
+
+- **Superseded**: §58.4's "head convs are numerically WRONG"; §61.1's "the proto's convs fail on the
+  NPU for the same open reason"; and the *interpretation* of §59's FAIL table. §59's measurements
+  were real — the configuration fed them a twice-permuted input.
+- **Still stands**: §59's retraction of §§58.5–58.6 (those passes were genuinely vacuous), the
+  atom-4 input convention for 3×3, one-output-per-loadable, and the C++ head's correctness.
+- **Not changed by this finding**: the head and proto still *run* on the CPU. That placement was a
+  user decision; the evidence motivating it is now falsified, but moving them back is a separate
+  decision and a separate piece of work (Phase M). The NPU head was measured at ~1.72 ms vs 414 ms
+  on the CPU (§58.4), so the prize is large.
+
+### 65.6 Guard added
+
+`vision_session` accepts **`in_staged 1`**, meaning the file is already in atom-`in_atom` layout and
+must not be transformed. It now logs which of the three paths it took (`NCHW`, `NCHW -> atom-N`,
+`ALREADY staged atom-N`) instead of an ambiguous "input staged as contiguous atom-N". Verified on
+silicon: `in_atom 4 + in_staged 1` on `chain_a4in.bin` gives **7.77e-08 PASS**.
+
+**Lesson**: §59 taught that a gate comparing a thing to itself always passes. This is the mirror
+image — *a correct gate fed a corrupted input always fails*, and looks exactly like a hardware
+defect. Both directions need a control: positive (a known-good build must pass) **and** negative
+(a perturbed input must fail). Every probe here ran both.

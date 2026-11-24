@@ -8,8 +8,13 @@
  *     yolov8n trunk gave P3 0.998 / P4 0.624 / P5 0.044 fused, but 0.99821 / 0.99562 / 0.99000
  *     split (FINDINGS §55.18). Use `bakeoff/split_outputs.py` to produce the loadables.
  *  2. **Input staging.** A multi-channel conv input must be contiguous channel atoms
- *     `[C/A,H,W,A]` (A=4 measured); a C=3 image input stays NCHW (§55.13). `in_atom` in the
- *     manifest selects this; 0 means leave NCHW.
+ *     `[C/A,H,W,A]`; a C=3 image input stays NCHW (§55.13). **The atom width depends on the
+ *     kernel: 3x3 needs A=4, 1x1 needs A=16** (§65, confirmed on random-weight and real-weight
+ *     graphs). `in_atom N` means "the file is NCHW, stage it into atom-N"; 0 leaves NCHW.
+ *  2b. **Never stage twice.** `npz_to_bins.py --in-atom N` already writes the staged layout. Passing
+ *     such a file with `in_atom N` permutes it again and produces cosine 0.16-0.80 against a valid
+ *     golden — which is what every "NPU conv divergence" in §§58.4/59/61.1 actually was (§65).
+ *     Declare `in_staged 1` when the file is already in atom-`in_atom` layout.
  *  3. **Outputs are plain NCHW** for single-output builds (§55.18).
  *  4. **Entry-sized output allocations** (2 MiB) with the descriptor carrying the true tensor
  *     size — shrinking to the write extent broke first-run determinism (§45.3).
@@ -58,6 +63,11 @@ struct OutSpec {
 
 struct Manifest {
     int in_atom = 0;
+    // `in_atom N` means "the file is NCHW, stage it into atom-N". Files produced by
+    // `npz_to_bins.py --in-atom N` are ALREADY staged, and staging them again silently permutes
+    // the input into garbage (FINDINGS §65 — this alone explained every "NPU conv divergence").
+    // `in_staged 1` declares the file is already in atom-`in_atom` layout and skips the transform.
+    int in_staged = 0;
     std::string input_path;
     int in_C = 0, in_H = 0, in_W = 0;
     std::vector<OutSpec> outs;
@@ -75,6 +85,8 @@ Manifest read_manifest(const std::string &path) {
         ss >> key;
         if (key == "in_atom") {
             ss >> m.in_atom;
+        } else if (key == "in_staged") {
+            ss >> m.in_staged;
         } else if (key == "input") {
             ss >> m.input_path >> m.in_C >> m.in_H >> m.in_W;
         } else if (key == "out") {
@@ -206,13 +218,19 @@ int main(int argc, char **argv) {
     const size_t in_bytes = static_cast<size_t>(m.in_C) * m.in_H * m.in_W * 2;
     std::vector<uint16_t> raw;
     if (!read_file(m.input_path, raw, in_bytes)) return 1;
-    if (m.in_atom > 0) {
+    if (m.in_staged && m.in_atom <= 0) {
+        std::printf("FAIL: in_staged 1 needs in_atom > 0 to say which layout the file is in\n");
+        return 1;
+    }
+    if (m.in_atom > 0 && !m.in_staged) {
         if (m.in_C % m.in_atom) {
             std::printf("FAIL: in_atom %d does not divide C=%d\n", m.in_atom, m.in_C);
             return 1;
         }
         raw = to_atoms(raw, m.in_C, m.in_H, m.in_W, m.in_atom);
-        std::printf("input staged as contiguous atom-%d\n", m.in_atom);
+        std::printf("input staged NCHW -> contiguous atom-%d (file assumed NCHW)\n", m.in_atom);
+    } else if (m.in_atom > 0) {
+        std::printf("input taken as ALREADY staged atom-%d (no transform applied)\n", m.in_atom);
     } else {
         std::printf("input staged NCHW\n");
     }

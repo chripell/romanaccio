@@ -604,7 +604,7 @@ These phases exist so that debt is scheduled rather than forgotten.
 
 | Phase | Follow-up | Depends on | Tier |
 | :--- | :--- | :--- | :--- |
-| **I** | Root-cause the NPU real-weight conv divergence | — (**keystone**) | **max** |
+| **I** | ~~Root-cause the NPU conv divergence~~ **SOLVED — harness bugs, §65** | — (**keystone**) | **max** |
 | **J** | INT8 on the vision path (submit wedges the driver) | — | **max** |
 | **K** | Resolution gate: load above 416 | — | **max** |
 | **L** | YOLO26 proper — C2PSA/TopK off the NPU path | — | **max** |
@@ -628,23 +628,33 @@ stride-2 0.402/0.398, p01 0.434, p12 0.754, chain3 0.159–0.281, `proto_a` 0.42
 distances of 1.6e-03–4.9e-03. So it is **not** "convs do not work" — something distinguishes these
 graphs, and nobody knows what.
 
-- [ ] Re-establish the baseline with the guards now in place: separate golden/dump directories and
-      the path-identity check. §59 retracted an entire diagnosis because golden and dump were the
-      same file; do not rebuild on that.
-- [ ] **Positive and negative control on every probe**: a build known to pass must pass, and
-      perturbed weights must fail. A probe that cannot fail is not evidence.
-- [ ] Test whether the derived weight-blob layout (`inspect_weight_layout.py`, weight tagging) holds
-      for the *failing* geometries — k=1, stride 2, small `Cin`, `Co` not a multiple of the atom —
-      rather than assuming the dense-conv result transfers.
-- [ ] Test whether the divergence is a **permutation** vs wrong arithmetic: score candidate layouts
-      by cosine (`search_layout.py`), never by tight-tolerance index matching, which FP16 noise
-      (0.08–0.25) makes unsound.
-- [ ] Separate input staging from weight layout: feed the same conv with atom-4 and NCHW inputs and
-      compare against the golden for each.
-- **Gate**: a mechanism that **predicts pass/fail on held-out geometries**, or a documented hard
-      limit with a minimal reproducer. "Still unknown" is not a pass. Either outcome is publishable;
-      the current state is not.
-- **Unblocks**: moving the head and/or proto back to the NPU, and therefore Phase M.
+**Status 2026-11-24: SOLVED — gate MET. There is no NPU conv divergence.** Full evidence in
+**FINDINGS §65**; tools `bakeoff/probe_staging.py` and `bakeoff/verify_isolate_goldens.py`.
+Three harness bugs, zero hardware faults:
+
+1. **Double input atomization.** `npz_to_bins.py --in-atom 4` already writes `[C/A,H,W,A]`; the
+      manifests *also* said `in_atom 4`, so `vision_session` permuted it again. Every failing
+      isolate (`k3`, `st0`, `chain3`, `proto_a`, all six head branches) was fed twice-staged data.
+2. **The atom width is kernel-dependent: 3×3 → 4, 1×1 → 16.** Found by sweep on `k1`, confirmed on
+      the held-out real-weight 1×1 `st2` (2.47e-08 at atom-16 vs 0.2274 at atom-4).
+3. **A stale golden.** `st1_gold.bin` was not `ORT(st1, st0_gold)`; the NPU agreed with ORT, not
+      with the file. Rebuilding the chain fixed `st1` (1.90e-07) and `st2` (2.47e-08).
+
+- [x] Baseline re-established with separate golden/dump dirs and the path-identity guard.
+- [x] **Positive and negative control on every probe** — known-good staging passes, perturbed input
+      fails. Both ran on every graph tested.
+- [x] Layout scored by **cosine**, never tight-tolerance index matching.
+- [x] Input staging separated from weight layout: the weight blob was never wrong.
+- [x] **Held-out prediction**: all six head branches pass (2.18e-07 … 6.72e-03) where §58.4 measured
+      0.78–0.99 FAIL; `in_atom 4` reproduces §58.4's 0.80308 exactly. `proto_a` passes at 1.33e-06.
+      Branch goldens independently verified against ORT at 0.99999997.
+- [x] Guard: `vision_session` accepts **`in_staged 1`** and logs which staging path it took.
+- **Gate — MET**: a mechanism that predicts pass/fail on held-out geometries, with controls.
+
+**Consequence, and it is a decision for the user, not a silent change.** The head and proto are on
+the CPU because of evidence that is now falsified. They still *run* there — nothing was moved. The
+NPU head was measured at **~1.72 ms vs 414 ms** on the CPU (§58.4), so re-placement is worth roughly
+two orders of magnitude on the head. That work is **Phase M**, now unblocked.
 
 ### Phase J — INT8 on the vision path — **max**
 
@@ -697,7 +707,14 @@ inference (`tensor<*xf32>`).
 ### Phase M — DSP lowering, per-stage telemetry, cost attribution — **max** lowering, **flash** runs
 
 The plan's DSP mask matmul was never built; proto and masks run on the P550, so there is currently
-**no proto readback to attribute** and no per-stage timing. Depends on **Phase I**.
+**no proto readback to attribute** and no per-stage timing. Depends on **Phase I — now SOLVED (§65)**,
+so this is unblocked.
+
+- [ ] **Re-place the head and/or proto on the NPU.** §65 removed the reason they were on the CPU:
+      all six head branches and `proto_a` verify against golden. The NPU head measured ~1.72 ms vs
+      414 ms on the CPU. **This reverses a user decision, so confirm before changing the shipped
+      path**; keep the CPU implementation as the reference oracle either way.
+- [ ] Use `in_staged 1` (or feed NCHW) for every isolate; 1×1 graphs need atom-16, 3×3 need atom-4.
 
 - [ ] Emit per-stage telemetry from `vision_session`: `n_submits`, `ms_npu`, `ms_dsp`, `ms_readback`,
       `ms_post`; surface it in the API response and the UI timing panel (today only `ms`/`queued_ms`).
