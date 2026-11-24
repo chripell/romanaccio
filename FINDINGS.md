@@ -3580,3 +3580,44 @@ mismatch can be tested directly — pre-permute the ONNX weights by the inverse 
 recompile, and check whether the NPU then reproduces the *original* golden. If it does, EsAAC's
 weight ordering disagrees with what the hardware reads, and the inverse permutation is a workaround.
 That is the next experiment; no claim is made yet about which side is wrong.
+
+### 55.10 Failure pinned to multi-weight accumulation, not layout
+
+**Input/output conventions now fully separated and confirmed.** New probes with `C_in=64 → C_out=16`
+(center-identity weights, per-axis tags) show the output is **strided atom-4** and the undo
+reconstructs all three tag arrays **exactly**. So:
+- the NPU reads a multi-channel **input in plain NCHW** (confirmed, not permuted);
+- the output layout follows the **input** channel count — `C_in=64, C_out=16` is strided, whereas
+  `C_in=3, C_out=16` (§55.7 `conv0`) was plain NCHW. Refines §55.8's "geometry-dependent".
+
+**Minimal-term probes (C=4, 52×52, strided-atom4 undo) — the decisive result:**
+
+| weights | nonzero terms per output | cosine vs golden |
+| :--- | :--- | ---: |
+| center identity | **1** | **1.00000000** |
+| center + one neighbour tap, same channel | 2 (taps) | 0.94153132 |
+| center, own + next channel | 2 (channels) | 0.65560167 |
+
+**A single weight per output channel is computed exactly; adding a second weight breaks it.**
+Dense convs fail even at `C_in=4` (raw 0.205), so multi-atom accumulation is *not* required to
+trigger the fault.
+
+Character of the error: NPU RMS **1.1008** vs golden **0.7856** (≈1.4× too large). Least-squares fit
+`out[c] ≈ α·in[c] + β·second` gives **α = 1.18–1.92** (should be 1) and **β ≈ −0.14…+0.07**
+(should be 1), with residual RMS 0.25–0.40 — i.e. the output is **not a clean linear combination**
+of the expected terms.
+
+**Falsified this round** (all measured, none beats the plain comparison): depthwise/groups=C
+(0.056); single input-atom group only (max 0.173, and all 16 groups contribute); the full kernel
+dihedral group — transpose 0.348, rot90 0.350, rot270 0.350, antitranspose 0.352, plus the earlier
+flips; spatial shifts ±3 in h and w (best 0.361); channel permutation (64×64 correlation matrix,
+no bijection, best-per-channel mean 0.48); strided input layout (0.339); diagonal-center-weight-only
+(0.003); sum-of-all-channels (0.484) and 3-term sums (0.598).
+
+**Status: the objective is NOT met.** Only single-term convs reach cosine 1.0. On the real model the
+best tensor is still P3 at 0.99821 (distance 0.0018, passes), while P4/P5 and every dense conv fail.
+The fault is now localised to **accumulation of multiple weights per output channel**, which is a
+compiler/hardware configuration question (CACC partial-sum handling in the FP16 path), not a tensor
+layout question. Next: compare the CACC/`psum` fields in the compiled `op_list` between the
+1-term loadable (exact) and the 2-term loadable (wrong) — same geometry, so any difference is the
+configuration that changes accumulation.
