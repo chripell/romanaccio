@@ -150,7 +150,7 @@ double cosine(const uint16_t *a, const uint16_t *b, size_t n) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        std::printf("usage: %s <manifest> [--out-dir DIR] [--verify-golden DIR] [--iters N] [--integrity] [--die N] [--head WDIR --json OUT --img S]\n",
+        std::printf("usage: %s <manifest> [--out-dir DIR] [--verify-golden DIR] [--iters N] [--integrity] [--die N] [--head WDIR --json OUT --img S --conf F --iou F]\n",
                     argv[0]);
         return 2;
     }
@@ -160,6 +160,7 @@ int main(int argc, char **argv) {
     int die = 0;
     std::string head_dir, json_out;
     int img_size = 416;
+    float conf = 0.25f, iou = 0.45f;
     for (int i = 2; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--out-dir") && i + 1 < argc) out_dir = argv[++i];
         else if (!std::strcmp(argv[i], "--verify-golden") && i + 1 < argc) golden_dir = argv[++i];
@@ -169,6 +170,8 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--head") && i + 1 < argc) head_dir = argv[++i];
         else if (!std::strcmp(argv[i], "--json") && i + 1 < argc) json_out = argv[++i];
         else if (!std::strcmp(argv[i], "--img") && i + 1 < argc) img_size = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--conf") && i + 1 < argc) conf = std::atof(argv[++i]);
+        else if (!std::strcmp(argv[i], "--iou") && i + 1 < argc) iou = std::atof(argv[++i]);
         else { std::printf("FAIL: unknown option %s\n", argv[i]); return 2; }
     }
 
@@ -316,6 +319,8 @@ int main(int argc, char **argv) {
         } else {
             eswin::vision::HeadConfig hc;
             hc.img = img_size;
+            hc.conf_thresh = conf;
+            hc.iou_thresh = iou;
             std::vector<float> maps[3];
             int idx = 0;
             for (const auto &L : live) {

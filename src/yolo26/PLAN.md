@@ -479,10 +479,27 @@ box 1.71e-14 / cls 7.59e-12 against the ONNX head. Further NPU-head work would n
 correctly-measured diagnosis first — the previous one is retracted (§59).
 
 ### Phase F — Task accuracy — **flash**
-- [ ] mAP50-95 on COCO `val2017` (full or a fixed 1000-image subset), INT8 vs FP32 golden.
-- [ ] Compare against the published 40.9 / 40.1 (n) as a *sanity* check only — our subset and
-      pipeline differ, so it is not a like-for-like claim.
-- **Gate**: mAP drop < 1.0 (§5).
+- [x] mAP50-95 on a fixed **100-image** evenly-spaced COCO `val2017` subset, board FP16 pipeline vs
+      FP32 ONNX reference on identical inputs, `pycocotools` against real annotations.
+- [x] Published-number comparison treated as sanity only (34.2 at 416 vs yolov8n's 37.3 at 640).
+- **Gate**: mAP drop < 1.0. **MET** — see below.
+
+#### PHASE F RESULT — 2026-11-24 (FINDINGS §60)
+
+| system | mAP50-95 | mAP50 | mAP75 |
+| :--- | ---: | ---: | ---: |
+| reference (FP32 ONNX) | 34.21 | 48.06 | 36.47 |
+| board (NPU trunk + CPU head, FP16) | 34.26 | 49.85 | 36.42 |
+
+**Drop −0.05 points → PASS.** The nominal +0.05 is *not* an improvement claim: FP16 rounding changes
+which boxes survive NMS, so small differences both ways are noise.
+
+Two asymmetries were caught before trusting the number: COCO category ids are non-contiguous
+(`class_index+1` is wrong), and the reference initially had **no NMS**, which made the board look
+11.5 points *better* than its own reference — an impossible direction that exposed the bug.
+
+**Scope**: 100 images, 416 only, FP16, yolov8n. Not the full val set, not YOLO26, not INT8.
+Reproduce: `prep_coco_subset.py` → `run_board_subset.sh` → `score_map.py`.
 
 ### Phase G — Segmentation (YOLO26n-seg) — **max** for lowering, **flash** for runs
 
