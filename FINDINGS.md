@@ -3404,3 +3404,40 @@ Two follow-up tests:
 interleave them in a way no channel-atom permutation expresses; or real FP16 error growth in the
 stride-2 path. Next: search h/w-band interleavings for `model.16`, and if none fits, treat it as
 numerics and compare a single-band crop.
+
+### 55.5 Band-interleaving search: not a layout in the atom x band family (validated tool)
+
+Added `bakeoff/search_layout.py`, searching atom ∈ {8,16,32,64} × h-bands × w-bands ∈ {1,2,13,26}
+× all 720 axis orders = **46,080 layouts**, motivated by the `SplitF_h_0_w_*` tiling in the streams.
+
+**The first version of the tool was wrong, and its positive control caught it.** It scored layouts
+by "exact index correspondences" (distinctive golden values matched to their nearest NPU index
+within tol 0.02). It reported *no layout fits* for the **known-good P3 atom-16 case** — so the tool,
+not the model, was broken. Two defects:
+1. The canonical axis order `(nh,nw,na,Hb,Wb,atom)` does **not** flatten to NCHW; it must be
+   `(na,atom,nh,Hb,nw,Wb)` so that c=(ca,at), h=(bh,hb), w=(bw,wb).
+2. More fundamentally, **FP16 differences at large magnitudes are 0.08–0.25 even for the correct
+   layout** (measured on P3: golden 4.5664 vs NPU 4.4609 at the mapped index). A 0.02 tolerance
+   therefore selects *coincidental duplicate values*, not true correspondences. Index-constraint
+   scoring is unsound for this data.
+
+Rewritten to score by **subsampled cosine, then re-score the top candidates on the full tensor**.
+**Positive control now passes**: it recovers atom=16 at cos **0.99821389** for P3, matching §55.2.
+
+With the validated tool:
+
+| Tap | best cosine over 46,080 layouts |
+| :--- | ---: |
+| `model.15` P3 (control) | **0.99821389** (atom=16) |
+| `model.16` conv | 0.11959732 |
+| `model.19` conv | 0.19326730 |
+
+**Conclusion**: the deep-tap divergence is **not** an atom/band permutation in this family. Combined
+with §55.4 (correct slot order, exact write extent, matching pre-activation tap point), the
+remaining explanations are genuine numerics in the **stride-2** path, or a layout outside the
+searched family.
+
+**Next, decisive and small**: compile a *single* stride-2 conv loadable with the same geometry as
+`model.16` and compare it against a golden for that conv alone. If it diverges in isolation, the
+fault is stride-2 conv lowering, not accumulation through the neck — and it is reproducible in a
+12-node graph instead of a 167-node one.
