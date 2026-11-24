@@ -4530,3 +4530,73 @@ side-by-side view and per-stage telemetry (`ms_npu`/`ms_dsp`/`ms_readback`/`ms_p
 implemented. Segment is shown **disabled with a "not ready" badge** rather than advertised, because
 Phase G's host proto and mask mAP are outstanding (§61.1). `deploy/yolo26.service` is provided and
 documents the `/dev/npu*` udev/`sudo` requirement.
+
+---
+
+## 63. Phase G complete — segmentation runs end-to-end: NPU trunk + CPU head/proto/masks
+
+The proto joins the head on the CPU (§61.1 decided the placement; this implements and verifies it).
+Segmentation now produces real masks on silicon and passes the accuracy gate.
+
+### 63.1 The deconv identity executes exactly on the P550
+
+`export_seg_weights.py` emits the proto's `ConvTranspose(k2,s2,p0)` as the equivalent
+`Conv1x1(Cin -> 4*Cout)` weight, and the C++ runs that conv plus a depth-to-space reorder. The
+exporter asserts its own weight mapping round-trips before writing.
+
+**Fed golden feature maps, the CPU proto matches the FP32 reference at cosine 1.0000000,
+distance 3.391e-08.** Every one of the 6 masks on the test image is **IoU 1.0000** against the
+reference. So the host implementation — cv4 coefficients, proto, sigmoid, crop, threshold, RLE —
+is equivalent, not approximately similar.
+
+Fed the NPU's maps instead, proto distance is **1.618e-03**, which is the *same* as the p3 trunk
+distance feeding it (1.608e-03). The proto adds no measurable error of its own.
+
+`--head-from-golden DIR` was added to `vision_session` precisely to separate these two. Without it,
+host correctness and trunk FP16 error are confounded and a single number cannot attribute either.
+
+### 63.2 `distance` in the vision gates means `1 - cosine`
+
+Worth stating because it caused a moment of apparent contradiction: the board's seg trunk measures
+cosine 0.9983925 / 0.9970415 / 0.9951423, i.e. distances 1.61e-03 / 2.96e-03 / 4.86e-03 — exactly
+the figures §61 reported. The proto gate was initially written as `cosine > 0.999`, which failed a
+proto that was merely inheriting its input's error. It now gates on distance < 5e-3, the same
+currency as the trunk gates.
+
+### 63.3 `cls_sigmoid` means "the C++ should apply sigmoid", not "the graph already did"
+
+The seg export applies `Sigmoid` to the class scores inside the graph, which tempting-but-wrong
+reasoning says means the host must skip it. The host computes cv3 itself and therefore emits
+**logits**; it must apply sigmoid to match. Running with `--cls-sigmoid 0` produced
+"scores" of **2.255, 1.299, 1.021, 0.975** — a probability above 1.0 is the tell — and only 4 of 6
+detections survived the threshold. With it set correctly: 6 detections at 0.905 / 0.786 / 0.735 /
+0.726 / 0.508 / 0.478 against the reference's 0.909 / 0.804 / 0.774 / 0.727 / 0.523 / 0.486.
+
+### 63.4 Mask mAP on 100 COCO val images — gate MET
+
+Same bins as the detection gate (`prep_coco_subset.py`), so box and mask results are comparable.
+The reference mask procedure is a single shared function (`make_seg_golden.reference_detections`,
+imported by `prep_seg_subset.py`) mirroring the C++, and the letterbox undo happens once, in
+Python, for both sides.
+
+| | mask mAP | mAP50 | mAP75 | instances |
+|---|---|---|---|---|
+| reference (FP32 ONNX) | **23.76** | 41.42 | 24.32 | 13259 |
+| board (NPU trunk + CPU head/proto) | **22.66** | 39.36 | 24.39 | 13131 |
+
+**Drop 1.099 points, gate < 1.5 → PASS.** mAP75 is 0.07 *higher* on the board; that is noise at one
+threshold, not a claim of improvement, and nothing like the +11.5 artefact the missing-NMS bug
+produced in §60.
+
+Per-instance mask IoU on the sample image, NPU-fed: 0.9763 / 0.9545 / 1.0000 / 0.9200 / 0.9785 /
+0.9794.
+
+### 63.5 Still not done
+
+The proto and mask assembly run on the **P550, not the DSP** — the plan's DSP matmul lowering is
+untouched, and no HW-01 sweep was run for proto geometries because no proto geometry executes on
+the NPU. Throughput is therefore not the planned shape. The detect API regression suite still
+passes with the seg-capable binary (p50 1118 ms, 0 kernel Oops).
+
+Reproduce: `export_seg_weights.py` → `make_seg_golden.py` (single image) or `prep_seg_subset.py`
+(subset) → `run_board_seg_subset.sh` → `score_segm.py`.

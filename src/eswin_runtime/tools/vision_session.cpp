@@ -135,6 +135,17 @@ bool read_file(const std::string &p, std::vector<uint16_t> &dst, size_t expect) 
     return true;
 }
 
+double cosine_f(const float *a, const float *b, size_t n) {
+    double dot = 0, na = 0, nb = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const double x = a[i], y = b[i];
+        if (!std::isfinite(x) || !std::isfinite(y)) return std::nan("");
+        dot += x * y; na += x * x; nb += y * y;
+    }
+    if (na <= 0 || nb <= 0) return std::nan("");
+    return dot / (std::sqrt(na) * std::sqrt(nb));
+}
+
 double cosine(const uint16_t *a, const uint16_t *b, size_t n) {
     double dot = 0, na = 0, nb = 0;
     for (size_t i = 0; i < n; ++i) {
@@ -150,7 +161,8 @@ double cosine(const uint16_t *a, const uint16_t *b, size_t n) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        std::printf("usage: %s <manifest> [--out-dir DIR] [--verify-golden DIR] [--iters N] [--integrity] [--die N] [--head WDIR --json OUT --img S --conf F --iou F]\n",
+        std::printf("usage: %s <manifest> [--out-dir DIR] [--verify-golden DIR] [--iters N] [--integrity] [--die N] [--head WDIR --json OUT --img S --conf F --iou F]\n"
+                    "       seg: [--seg NM --cls-sigmoid 0|1 --mask-thresh F --proto-golden FILE]\n",
                     argv[0]);
         return 2;
     }
@@ -161,6 +173,9 @@ int main(int argc, char **argv) {
     std::string head_dir, json_out;
     int img_size = 416;
     float conf = 0.25f, iou = 0.45f;
+    int seg_masks = 0, cls_sigmoid = 1;
+    float mask_thresh = 0.5f;
+    std::string proto_golden, head_from_golden;
     for (int i = 2; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--out-dir") && i + 1 < argc) out_dir = argv[++i];
         else if (!std::strcmp(argv[i], "--verify-golden") && i + 1 < argc) golden_dir = argv[++i];
@@ -172,6 +187,11 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--img") && i + 1 < argc) img_size = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--conf") && i + 1 < argc) conf = std::atof(argv[++i]);
         else if (!std::strcmp(argv[i], "--iou") && i + 1 < argc) iou = std::atof(argv[++i]);
+        else if (!std::strcmp(argv[i], "--seg") && i + 1 < argc) seg_masks = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--cls-sigmoid") && i + 1 < argc) cls_sigmoid = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--mask-thresh") && i + 1 < argc) mask_thresh = std::atof(argv[++i]);
+        else if (!std::strcmp(argv[i], "--proto-golden") && i + 1 < argc) proto_golden = argv[++i];
+        else if (!std::strcmp(argv[i], "--head-from-golden") && i + 1 < argc) head_from_golden = argv[++i];
         else { std::printf("FAIL: unknown option %s\n", argv[i]); return 2; }
     }
 
@@ -321,6 +341,11 @@ int main(int argc, char **argv) {
             hc.img = img_size;
             hc.conf_thresh = conf;
             hc.iou_thresh = iou;
+            hc.num_masks = seg_masks;
+            hc.mask_thresh = mask_thresh;
+            // Whether the export already sigmoid'd the class scores differs per graph; applying
+            // it twice squashes scores toward 0.5 and destroys ranking.
+            hc.cls_sigmoid = cls_sigmoid != 0;
             std::vector<float> maps[3];
             int idx = 0;
             for (const auto &L : live) {
@@ -331,18 +356,75 @@ int main(int argc, char **argv) {
                 for (size_t k = 0; k < nn; ++k) maps[idx][k] = h2f(pp[k]);
                 ++idx;
             }
+            // Feed the head/proto from golden maps instead of the NPU's, to separate host-side
+            // correctness from trunk FP16 error. Without this the two are confounded.
+            if (!head_from_golden.empty()) {
+                const char *nm3[3] = {"p3", "p4", "p5"};
+                for (int k = 0; k < 3; ++k) {
+                    std::vector<uint16_t> g;
+                    const std::string path = head_from_golden + "/" + nm3[k] + ".bin";
+                    if (!read_file(path, g, maps[k].size() * 2)) { ++failures; break; }
+                    if (g.size() != maps[k].size()) {
+                        std::printf("FAIL: %s golden size %zu != %zu\n", path.c_str(),
+                                    g.size(), maps[k].size());
+                        ++failures; break;
+                    }
+                    for (size_t j = 0; j < g.size(); ++j) maps[k][j] = h2f(g[j]);
+                }
+                std::printf("  head/proto fed from golden maps: %s\n", head_from_golden.c_str());
+            }
             if (idx != 3) {
                 std::printf("FAIL: --head needs exactly 3 feature maps, got %d\n", idx);
                 ++failures;
             } else {
+                std::vector<float> coeff;
                 auto raw = eswin::vision::detect_head_raw(hw, hc, maps[0].data(),
-                                                          maps[1].data(), maps[2].data(), &herr);
+                                                          maps[1].data(), maps[2].data(), &herr,
+                                                          seg_masks > 0 ? &coeff : nullptr);
                 if (raw.empty()) {
                     std::printf("FAIL: head: %s\n", herr.c_str());
                     ++failures;
                 } else {
                     auto dets = eswin::vision::nms_from_raw(raw, hc);
                     std::printf("  head: %zu detections\n", dets.size());
+                    std::vector<float> proto;
+                    std::vector<eswin::vision::Mask> masks;
+                    int ph = 0, pw = 0;
+                    if (seg_masks > 0) {
+                        if (!eswin::vision::proto_forward(hw, hc, maps[0].data(), proto, &herr)) {
+                            std::printf("FAIL: proto: %s\n", herr.c_str());
+                            ++failures;
+                        } else {
+                            ph = pw = 2 * (img_size / 8);
+                            std::printf("  proto: %zu floats [%d,%d,%d]\n", proto.size(),
+                                        seg_masks, ph, pw);
+                            if (!proto_golden.empty()) {
+                                std::vector<uint16_t> g;
+                                if (!read_file(proto_golden, g, proto.size() * 2)) ++failures;
+                                else if (g.size() != proto.size()) {
+                                    std::printf("FAIL: proto golden size %zu != %zu\n",
+                                                g.size(), proto.size());
+                                    ++failures;
+                                } else {
+                                    std::vector<float> gf(g.size());
+                                    for (size_t k = 0; k < g.size(); ++k) gf[k] = h2f(g[k]);
+                                    const double c = cosine_f(proto.data(), gf.data(), proto.size());
+                                    // Gate on distance (1-cosine), the same currency the trunk
+                                    // gates use. A flat 0.999 cosine bar would fail a proto that
+                                    // merely inherits its FP16 input's error.
+                                    const double dist = 1.0 - c;
+                                    const bool ok = std::isfinite(c) && dist < 5e-3;
+                                    std::printf("  proto vs golden: cosine %.7f distance %.3e  %s\n",
+                                                c, dist, ok ? "PASS" : "FAIL");
+                                    if (!ok) ++failures;
+                                }
+                            }
+                            const size_t anchors = raw.size() / (4 + hc.num_classes);
+                            masks = eswin::vision::assemble_masks(proto, ph, pw, coeff,
+                                                                  anchors, dets, hc);
+                            std::printf("  masks: %zu\n", masks.size());
+                        }
+                    }
                     if (!json_out.empty()) {
                         std::ofstream jf(json_out);
                         if (!jf) { std::printf("FAIL: cannot write %s\n", json_out.c_str()); ++failures; }
@@ -354,7 +436,18 @@ int main(int argc, char **argv) {
                                 jf << "{\"category_id\":" << d.cls
                                    << ",\"bbox\":[" << d.x1 << "," << d.y1 << ","
                                    << (d.x2 - d.x1) << "," << (d.y2 - d.y1) << "]"
-                                   << ",\"score\":" << d.score << "}";
+                                   << ",\"score\":" << d.score;
+                                if (i < masks.size()) {
+                                    const auto &mk = masks[i];
+                                    jf << ",\"segmentation\":{\"size\":[" << mk.h << "," << mk.w
+                                       << "],\"counts\":[";
+                                    for (size_t k = 0; k < mk.counts.size(); ++k) {
+                                        if (k) jf << ",";
+                                        jf << mk.counts[k];
+                                    }
+                                    jf << "]}";
+                                }
+                                jf << "}";
                             }
                             jf << "]\n";
                         }

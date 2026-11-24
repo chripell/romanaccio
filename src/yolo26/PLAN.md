@@ -506,9 +506,10 @@ Reproduce: `prep_coco_subset.py` → `run_board_subset.sh` → `score_map.py`.
 Detection must be green first: seg reuses the whole backbone/neck and adds a proto branch, so it is
 an increment, not a second port. Measured basis in §3.2.
 
-**Status 2026-11-24: PARTIAL — trunk on NPU verified, proto placement decided (CPU), host proto and
-mask accuracy NOT implemented.** Evidence in FINDINGS §61/§61.1. No segmentation accuracy claim
-exists yet, and the UI/API deliberately do not advertise the task.
+**Status 2026-11-24: accuracy gate MET — segmentation runs end-to-end (NPU trunk + CPU
+head/proto/masks), mask mAP drop 1.099 < 1.5.** Evidence in FINDINGS §63 (and §61/§61.1 for the
+placement decision). The DSP lowering and throughput shape are still outstanding, so this is the
+accuracy gate, not the whole phase.
 
 - [x] Export seg e2e at opset 13 (`bakeoff/inventory_seg.json`) and build the golden on the 3090.
       Working graph is **yolov8n-seg**; YOLO26's C2PSA still does not compile (§55).
@@ -521,17 +522,23 @@ exists yet, and the UI/API deliberately do not advertise the task.
 - [x] **Placement decision: proto on the CPU**, consistent with the head decision. `proto_a` on
       silicon fails at 0.42705 — the same undiagnosed NPU-conv-with-real-weights issue as the head
       (§59 retracts the earlier "activation magnitude" diagnosis; it is still open).
-- [ ] **Host proto implementation**: 3 convs + the conv1x1/pixel-shuffle upsample + tail, then mask
-      assembly (coefficients × proto, crop to box, sigmoid, threshold).
+- [x] **Host proto implementation**: cv1 3×3+SiLU → conv1x1/pixel-shuffle → cv2 3×3+SiLU →
+      cv3 1×1+SiLU, plus cv4 mask coefficients and mask assembly (coefficients × proto, sigmoid,
+      crop to box in proto coords, threshold, column-major RLE). Fed golden maps: proto distance
+      **3.39e-08**, all masks **IoU 1.0000**. Fed NPU maps: distance 1.62e-03, identical to the p3
+      trunk error feeding it. `--head-from-golden` separates the two.
 - [ ] Quantize the proto branch with its own calibration — deferred while it runs on the CPU.
 - [ ] Mask assembly on DSP (`libes_onnx_matmul_s8s8.so`) — deferred for the same reason; threshold
       detections *before* assembly so the matmul covers kept instances only.
 - [ ] Proto buffer `Cached` + explicit invalidate; entry-sized surfaces (HW-06) — applies once any
       part of the proto returns to the NPU.
-- [ ] Re-run `stress_hw01_probe` for the new proto geometries — immunity is per-geometry.
-- [ ] Accuracy: **mask mAP50-95** on the COCO val subset vs the FP32 golden, alongside box mAP.
-- **Gate — NOT MET**: mask mAP drop < 1.5 vs golden; per-frame readback and cache-maintenance cost
-      measured and attributed; no HW-01 failures on the new geometries.
+- [ ] Re-run `stress_hw01_probe` for the new proto geometries — immunity is per-geometry. Not
+      applicable while no proto geometry runs on the NPU; required if any part moves back.
+- [x] Accuracy: **mask mAP50-95** on 100 COCO val images, same bins as the box gate —
+      reference **23.76**, board **22.66**, drop **1.099**.
+- **Gate — accuracy MET, cost attribution NOT MET**: mask mAP drop < 1.5 ✓; per-frame readback and
+      cache-maintenance cost measured and attributed ✗ (proto is on the CPU, so there is no proto
+      readback to attribute); no HW-01 failures on new NPU geometries — none added.
 
 ### Phase H — Product surface: production API + test web UI + camera — **flash**
 

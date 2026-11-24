@@ -112,7 +112,7 @@ const HeadTensor *HeadWeights::get(const std::string &key) const {
 
 std::vector<float> detect_head_raw(const HeadWeights &w, const HeadConfig &cfg,
                                    const float *p3, const float *p4, const float *p5,
-                                   std::string *err) {
+                                   std::string *err, std::vector<float> *coeff) {
     const int S = cfg.img;
     const int strides[3] = {8, 16, 32};
     const float *maps[3] = {p3, p4, p5};
@@ -123,6 +123,8 @@ std::vector<float> detect_head_raw(const HeadWeights &w, const HeadConfig &cfg,
     size_t total = 0;
     for (int i = 0; i < 3; ++i) { const int s = S / strides[i]; total += static_cast<size_t>(s) * s; }
     std::vector<float> out(static_cast<size_t>(4 + nc) * total, 0.0f);
+    const int nm = coeff ? cfg.num_masks : 0;
+    if (nm > 0) coeff->assign(static_cast<size_t>(nm) * total, 0.0f);
 
     size_t anchor_base = 0;
     for (int i = 0; i < 3; ++i) {
@@ -156,6 +158,23 @@ std::vector<float> detect_head_raw(const HeadWeights &w, const HeadConfig &cfg,
             conv(src, ci, s, s, *wt, bt, stage < 2, stage == 0 ? c1 : (stage == 1 ? c2 : cls));
         }
 
+        // cv4: mask coefficients. Identical 3-conv shape to cv3, so the same loop with nc -> nm.
+        std::vector<float> m1, m2, msk;
+        if (nm > 0) {
+            for (int stage = 0; stage < 3; ++stage) {
+                std::snprintf(key, sizeof(key), "/model.22/cv4.%d/cv4.%d.%d/%s|w", i, i, stage,
+                              stage < 2 ? "conv/Conv" : "Conv");
+                const HeadTensor *wt = w.get(key);
+                std::snprintf(key, sizeof(key), "/model.22/cv4.%d/cv4.%d.%d/%s|b", i, i, stage,
+                              stage < 2 ? "conv/Conv" : "Conv");
+                const HeadTensor *bt = w.get(key);
+                if (!wt) { fail(err, std::string("missing head weight ") + key); return {}; }
+                const float *src = stage == 0 ? maps[i] : (stage == 1 ? m1.data() : m2.data());
+                const int ci = stage == 0 ? Cin[i] : nm;
+                conv(src, ci, s, s, *wt, bt, stage < 2, stage == 0 ? m1 : (stage == 1 ? m2 : msk));
+            }
+        }
+
         const size_t A = static_cast<size_t>(s) * s;
         for (size_t a = 0; a < A; ++a) {
             const int gy = static_cast<int>(a) / s, gx = static_cast<int>(a) % s;
@@ -186,6 +205,8 @@ std::vector<float> detect_head_raw(const HeadWeights &w, const HeadConfig &cfg,
                 if (cfg.cls_sigmoid) v = 1.0f / (1.0f + std::exp(-v));
                 out[static_cast<size_t>(4 + c) * total + o] = v;
             }
+            for (int k = 0; k < nm; ++k)
+                (*coeff)[static_cast<size_t>(k) * total + o] = msk[static_cast<size_t>(k) * A + a];
         }
         anchor_base += A;
     }
@@ -209,7 +230,7 @@ std::vector<Detection> nms_from_raw(const std::vector<float> &raw, const HeadCon
         Detection d;
         d.x1 = cx - bw * 0.5f; d.y1 = cy - bh * 0.5f;
         d.x2 = cx + bw * 0.5f; d.y2 = cy + bh * 0.5f;
-        d.score = bs; d.cls = best;
+        d.score = bs; d.cls = best; d.anchor = a;
         cand.push_back(d);
     }
     std::sort(cand.begin(), cand.end(),
@@ -231,6 +252,97 @@ std::vector<Detection> detect_head(const HeadWeights &w, const HeadConfig &cfg,
                                    const float *p3, const float *p4, const float *p5,
                                    std::string *err) {
     return nms_from_raw(detect_head_raw(w, cfg, p3, p4, p5, err), cfg);
+}
+
+bool proto_forward(const HeadWeights &w, const HeadConfig &cfg, const float *p3,
+                   std::vector<float> &out, std::string *err) {
+    const int s = cfg.img / 8;
+    auto need = [&](const std::string &k) -> const HeadTensor * {
+        const HeadTensor *t = w.get(k);
+        if (!t) fail(err, "missing proto weight " + k);
+        return t;
+    };
+    const HeadTensor *w1 = need("/model.22/proto/cv1/conv/Conv|w");
+    const HeadTensor *b1 = w.get("/model.22/proto/cv1/conv/Conv|b");
+    const HeadTensor *wu = need("/model.22/proto/upsample/upsample_as_conv1x1|w");
+    const HeadTensor *bu = w.get("/model.22/proto/upsample/upsample_as_conv1x1|b");
+    const HeadTensor *w2 = need("/model.22/proto/cv2/conv/Conv|w");
+    const HeadTensor *b2 = w.get("/model.22/proto/cv2/conv/Conv|b");
+    const HeadTensor *w3 = need("/model.22/proto/cv3/conv/Conv|w");
+    const HeadTensor *b3 = w.get("/model.22/proto/cv3/conv/Conv|b");
+    if (!w1 || !wu || !w2 || !w3) return false;
+
+    std::vector<float> a, u, shuf, b;
+    conv(p3, w1->d1, s, s, *w1, b1, true, a);
+    conv(a.data(), wu->d1, s, s, *wu, bu, false, u);   // 4*Cout channels, no activation
+
+    // depth-to-space: out[co, 2h+kh, 2w+kw] = u[co*4 + kh*2 + kw, h, w]
+    const int C = wu->d0 / 4, H2 = 2 * s, W2 = 2 * s;
+    shuf.assign(static_cast<size_t>(C) * H2 * W2, 0.0f);
+#pragma omp parallel for schedule(static)
+    for (int co = 0; co < C; ++co) {
+        for (int h = 0; h < s; ++h) {
+            for (int ww = 0; ww < s; ++ww) {
+                for (int kh = 0; kh < 2; ++kh) {
+                    for (int kw = 0; kw < 2; ++kw) {
+                        shuf[(static_cast<size_t>(co) * H2 + 2 * h + kh) * W2 + 2 * ww + kw] =
+                            u[(static_cast<size_t>(co * 4 + kh * 2 + kw) * s + h) * s + ww];
+                    }
+                }
+            }
+        }
+    }
+    conv(shuf.data(), w2->d1, H2, W2, *w2, b2, true, b);
+    conv(b.data(), w3->d1, H2, W2, *w3, b3, true, out);
+    return true;
+}
+
+std::vector<Mask> assemble_masks(const std::vector<float> &proto, int ph, int pw,
+                                 const std::vector<float> &coeff, size_t anchors,
+                                 const std::vector<Detection> &dets, const HeadConfig &cfg) {
+    const int nm = cfg.num_masks;
+    const size_t plane = static_cast<size_t>(ph) * pw;
+    std::vector<Mask> out;
+    if (nm <= 0 || proto.size() != static_cast<size_t>(nm) * plane) return out;
+    const float scale = static_cast<float>(ph) / static_cast<float>(cfg.img);
+    std::vector<float> m(plane);
+    std::vector<uint8_t> bin(plane);
+    for (const auto &d : dets) {
+        if (d.anchor >= anchors) continue;
+        const float *c = coeff.data() + d.anchor;      // stride `anchors` between mask channels
+        std::fill(m.begin(), m.end(), 0.0f);
+        for (int k = 0; k < nm; ++k) {
+            const float ck = c[static_cast<size_t>(k) * anchors];
+            const float *pk = proto.data() + static_cast<size_t>(k) * plane;
+            for (size_t i = 0; i < plane; ++i) m[i] += ck * pk[i];
+        }
+        // Crop to the box in proto coordinates. Everything outside is background, exactly as
+        // Ultralytics' crop_mask does; without it an instance's mask bleeds across the frame.
+        const float bx1 = d.x1 * scale, by1 = d.y1 * scale;
+        const float bx2 = d.x2 * scale, by2 = d.y2 * scale;
+        Mask mk; mk.w = pw; mk.h = ph;
+        for (int y = 0; y < ph; ++y) {
+            for (int x = 0; x < pw; ++x) {
+                const size_t i = static_cast<size_t>(y) * pw + x;
+                const bool inside = (x + 0.5f) >= bx1 && (x + 0.5f) < bx2 &&
+                                    (y + 0.5f) >= by1 && (y + 0.5f) < by2;
+                const float v = inside ? 1.0f / (1.0f + std::exp(-m[i])) : 0.0f;
+                bin[i] = v > cfg.mask_thresh ? 1 : 0;
+            }
+        }
+        // COCO uncompressed RLE: column-major runs, first run counts zeros (may be 0).
+        int run = 0; uint8_t cur = 0;
+        for (int x = 0; x < pw; ++x) {
+            for (int y = 0; y < ph; ++y) {
+                const uint8_t v = bin[static_cast<size_t>(y) * pw + x];
+                if (v == cur) { ++run; }
+                else { mk.counts.push_back(run); run = 1; cur = v; }
+            }
+        }
+        mk.counts.push_back(run);
+        out.push_back(std::move(mk));
+    }
+    return out;
 }
 
 } // namespace vision
