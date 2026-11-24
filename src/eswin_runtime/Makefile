@@ -112,6 +112,12 @@ $(TOOL_HW01V): tools/stress_hw01_vision.cpp $(OBJS)
 	$(CXX) $(CXXFLAGS) $< $(OBJS) -o $@ $(LDFLAGS)
 	@echo "Built: $@"
 
+# Host rescale+SiLU pricing for the split-rescale head design (FINDINGS §72). No runtime deps.
+$(BUILD_DIR)/bench_host_act: tools/bench_host_act.cpp
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
+	@echo "Built: $@"
+
 $(TEST_NLP): $(TEST_DIR)/test_tokenizer_sampler.cpp $(OBJS)
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< $(OBJS) -o $@ $(LDFLAGS)

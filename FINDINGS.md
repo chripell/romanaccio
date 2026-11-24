@@ -5069,3 +5069,44 @@ their measured best atom, and then compare end-to-end. Until then the CPU head s
 **Note**: `np.exp` overflowed on large negative pre-activations during the timing loop. It does not
 change the result (SiLU → 0 there) but a production host activation should use the numerically
 stable form, as the C++ path already does.
+
+---
+
+## 73. Split-rescale verdict: the host activation is 0.148 ms, not 2.56 ms — design is viable
+
+`tools/bench_host_act.cpp` prices `y = silu(x × 16)` with OpenMP and the same numerically stable
+SiLU the head already uses, on the board, 200 iters per geometry.
+
+| stage | elems | ms/call | Melem/s |
+| :--- | ---: | ---: | ---: |
+| scale0 cv2 (64×52×52) | 173056 | 1.6133 | 107 |
+| scale0 cv3 (80×52×52) | 216320 | 1.0536 | 205 |
+| **scale1 cv2 (64×26×26)** | 43264 | **0.1227** | 353 |
+| **scale1 cv3 (80×26×26)** | 54080 | **0.1480** | 366 |
+| scale2 cv2 (64×13×13) | 10816 | 0.0405 | 267 |
+| scale2 cv3 (80×13×13) | 13520 | 0.0470 | 288 |
+
+**The numpy figure in §72 was a 17× misleading upper bound.** The stage that actually fails
+(`scale1 cv3`, 54080 elems) costs **0.1480 ms** in C++, against 2.560 ms in numpy. The warm rows run
+at a consistent 267–366 Melem/s; the first row is inflated by cold first-touch (it is *slower* than
+the larger second row, which is the tell), so do not read 107 Melem/s as a property of that geometry.
+
+### 73.1 Cost of the design, with the terms that are measured
+
+Per affected stage: **NPU submit 0.179 ms (§72) + host rescale/SiLU 0.148 ms** = **0.327 ms**, plus a
+readback term still unmeasured. Scale 0 needs no treatment at all (§66: both branches exact), so the
+affected set is a subset of the scale-1/2 middle stages — at most four, not eighteen.
+
+Even taking all four at the scale-1 cost, that is **~1.3 ms** against the **414 ms** CPU head. The
+design is therefore viable by roughly two orders of magnitude, and the earlier "host activation
+dominates" concern was an artefact of measuring numpy.
+
+### 73.2 Still not done — no end-to-end claim
+
+- **Readback per stage** is unmeasured; it is the one remaining term and it is bounded by the
+  tensor sizes above (43–54 KB) against the measured Cached-MMZ read bandwidth.
+- **Exact affected-stage count** needs the scale-2 and cv2 branches split like `c31` was.
+- **No rescaled head has been built end-to-end**, and no detection has been produced through it.
+
+So: correctness solved (§71–§72), cost now favourable (§73), implementation outstanding. The head
+stays on the CPU until a rescaled head is built and its detections verified against the CPU head.
