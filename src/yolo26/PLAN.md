@@ -1,6 +1,7 @@
 # YOLO26 Dual-Die NPU Vision Plan (ESWIN EIC7700X / EIC7702)
 
-> **Target**: Ultralytics **YOLO26** (`n` and `s` first), object detection, static `1×3×640×640`, INT8.
+> **Target**: Ultralytics **YOLO26** (`n` and `s` first), **detection + instance segmentation**,
+> static `1×3×640×640`, INT8.
 > **Silicon**: `roma` (DeepComputing FML13V03), dual EIC7702 NPU, 8× SiFive P550, MMZ **11.0 GiB/die**.
 > **Status (2026-11-24)**: **No NPU code built yet.** What *is* measured: the exported ONNX op
 > inventory of every candidate, their arithmetic counted from the graph, the vendor YOLOv3
@@ -46,6 +47,8 @@ Published COCO val @640 (Ultralytics docs, fetched 2026-11-24) and **our own gra
 | **YOLO26n** | **40.9** (40.1 e2e) | 2.4 M | **5.419** | 368 / 384 | 350 / 351 | 4 | `[1,84,8400]` / **`[1,300,6]`** |
 | YOLO26s | **48.6** (47.8 e2e) | 9.5 M | **20.749** | 368 / 384 | 350 / 351 | 4 | same |
 | YOLO12n | 40.6 | 2.6 M | 7.5 (pub.) | 484 | 459 | **11** | `[1,84,8400]` |
+| **YOLO26n-seg** | — | — | **8.979** | 416 / 436 | 395 / 396 | 6 | `[1,300,38]` + `[1,32,160,160]` |
+| YOLO11n-seg | — | — | 9.561 | 355 | 337 | 4 | `[1,116,8400]` + `[1,32,160,160]` |
 
 Reproduce: [`bakeoff/export_and_inventory.py`](bakeoff/export_and_inventory.py) → `bakeoff/inventory.json`.
 Our counted GFLOPs agree with the published figures to ~2%, which validates the counter.
@@ -168,6 +171,38 @@ YOLO26 ships two heads. This is the single most consequential design choice in t
 the one-to-many head's decode+NMS on the host (or via `libes_nms_v2.so`). Keep this as an explicit
 branch, not a silent degradation.
 
+### 3.2 Segmentation — measured, and it reverses the readback advantage
+
+Segmentation is in scope (user request). Exported and inventoried the same way
+(`bakeoff/inventory_seg.json`):
+
+| Variant | GFLOPs | Outputs | Elements read back / frame |
+| :--- | ---: | :--- | ---: |
+| YOLO26n det **e2e** | 5.419 | `[1,300,6]` | **1,800** |
+| YOLO26n-seg **e2e** | **8.979** | `[1,300,38]` + `[1,32,160,160]` | **830,600** |
+| YOLO26n-seg default | 8.979 | `[1,116,8400]` + `[1,32,160,160]` | 1,793,600 |
+| YOLO11n-seg (either) | 9.561 | `[1,116,8400]` + `[1,32,160,160]` | 1,793,600 |
+
+**The proto tensor dominates everything**: `[1,32,160,160]` = 819,200 elements = **98.6%** of the
+e2e seg readback, ~3.2 MB FP32 or ~0.8 MB INT8 **per frame**. Segmentation e2e reads back **461×**
+more than detection e2e. The end-to-end head still helps (830,600 vs 1,793,600, 2.16× less), but it
+can no longer make readback "effectively free" — HW-02 is back in play for seg.
+
+Two new lowering facts, both verified against the catalogue:
+
+- **`ConvTranspose` ×1** appears (proto upsampling). It is **not in the NPU op matrix**, but DSP
+  kernels exist: `libes_conv_transpose_s8s8_clip.so`, `libes_conv_transpose_s8s8_lut.so`.
+  **Both are `s8s8` only — no FP16 variant found.** So the proto upsample must be INT8, or be
+  re-expressed as `Resize` + `Conv`. Decide in Phase G, do not assume.
+- **`Resize` count rises 2 → 4** in seg (extra proto upsampling), so DSP dispatch count grows.
+- Mask assembly (`coeffs @ proto`) is a MatMul; `libes_onnx_matmul_{f16f16,s8s8}.so` exist, so it
+  can go to DSP rather than the P550. On the CPU it is `N_keep × 32 × 25600` MACs — ~16 M for 20
+  kept instances, which is not free at video rates.
+
+**Design consequence**: for segmentation, prefer **INT8 proto + DSP mask assembly**, keep the proto
+buffer `Cached`, and threshold detections *before* assembling masks so the matmul is over kept
+instances only. Do not port the FP32 mask path from a GPU reference implementation.
+
 ---
 
 ## 4. Memory Layout — Much Easier Than the LLM Ports
@@ -179,6 +214,7 @@ branch, not a silent degradation.
 | Input frame `1×3×640×640` | 1.23 MB uint8 / 4.9 MB FP32 | Prefer uint8 into SDP input normalisation |
 | Peak feature maps | tens of MB | 640×640 stride-2 stem is the largest; budget in Phase B from the compiled surfaces |
 | Output (e2e) | **7.2 KB** FP32 | vs 2.8 MB for one-to-many |
+| Seg proto `[1,32,160,160]` | **3.2 MB** FP32 / 0.8 MB INT8 | **per frame** — dominates seg readback (§3.2) |
 
 Consequences:
 - **No weight chunking, no `POSIX_FADV_DONTNEED` streaming, no bandwidth wall.** The entire model
@@ -298,16 +334,64 @@ subtle error costs silicon time.
       pipeline differ, so it is not a like-for-like claim.
 - **Gate**: mAP drop < 1.0 (§5).
 
-### Phase G — Product surface: camera + board web server — **flash**
-- [ ] CLI: `yolo26_app --image/--video/--camera`, annotated output, JSON detections.
+### Phase G — Segmentation (YOLO26n-seg) — **max** for lowering, **flash** for runs
+
+Detection must be green first: seg reuses the whole backbone/neck and adds a proto branch, so it is
+an increment, not a second port. Measured basis in §3.2.
+
+- [ ] Export `yolo26n-seg` e2e at opset 13 (done: `bakeoff/inventory_seg.json`) and build its golden
+      on the 3090 — **including mask logits**, not just boxes.
+- [ ] **Resolve `ConvTranspose`**: the only DSP kernels are `s8s8` (`_clip`, `_lut`), no FP16. Either
+      quantize the proto upsample to INT8 or re-express it as `Resize`+`Conv`. Measure both against
+      the golden; do not assume the INT8 path preserves mask quality.
+- [ ] Quantize the proto branch with its own calibration — mask logits have a different dynamic
+      range from box regression, and §46's lesson is that boundaries are what break.
+- [ ] **Mask assembly on DSP** (`libes_onnx_matmul_s8s8.so`) rather than the P550; threshold
+      detections *before* assembly so the matmul covers kept instances only.
+- [ ] Proto buffer `Cached` + explicit invalidate; keep surfaces entry-sized (HW-06).
+- [ ] Re-run `stress_hw01_probe` for the **new** proto/`ConvTranspose` geometries — immunity is
+      per-geometry and does not carry over from the detection sweep.
+- [ ] Accuracy: **mask mAP50-95** on the COCO val subset, INT8 vs FP32 golden, alongside box mAP.
+- **Gate**: mask mAP drop < 1.5 vs golden; per-frame readback and cache-maintenance cost measured
+      and attributed; no HW-01 failures on the new geometries.
+
+### Phase H — Product surface: production API + test web UI + camera — **flash**
+
+Two surfaces, deliberately separated: an **API for production**, and a **web UI for exercising the
+functions by hand** (user request). The UI is a test harness, not the product.
+
+- [ ] **CLI first**: `yolo26_app --image/--video/--camera`, `--task detect|segment`, annotated
+      output, JSON detections.
+- [ ] **Production API** (board-side, `src/yolo26/server.py`): FastAPI, **no pydantic v2 models** —
+      `roma` has pydantic 1.10, which is exactly why `src/lfm3_harness/` runs there and
+      `lfm3_openai_server.py` cannot. Endpoints:
+      - `GET /healthz`, `GET /v1/models` (variants + tasks actually compiled and reachable)
+      - `POST /v1/detect` and `POST /v1/segment` — multipart image or JSON base64 → boxes, classes,
+        scores, and for seg either RLE/polygon masks or a PNG mask layer
+      - `POST /v1/infer` with a `task` field, for callers that want one entry point
+      - video: `GET /v1/stream/{id}` MJPEG with per-frame telemetry
+      - every response carries `n_submits`, `ms_npu`, `ms_dsp`, `ms_readback`, `ms_post`, so a slow
+        frame is attributable rather than mysterious
+- [ ] **Test web UI** (`web/index.html`, `app.js`, `styles.css`, zero build — harness pattern):
+      - **drag-and-drop / file-picker image upload** → detect or segment → render the image with
+        boxes, labels, scores and **mask overlays** (per-class colours, opacity slider)
+      - task selector (detect / segment), variant selector (n / s), confidence and IoU sliders
+      - side-by-side **golden vs NPU** mode: upload once, show the 3090 FP32 reference beside the
+        board result with per-output cosine — makes the differential gate visible instead of a
+        number in a log
+      - per-request timing breakdown panel fed by the telemetry above
+      - camera/RTSP live view with overlaid detections, FPS and latency
+      - **capability-gated**: only show tasks/variants that `/v1/models` reports available; never
+        advertise a camera that is not reachable
 - [ ] V4L2/RTSP capture into MMZ; zero-copy where the driver allows.
-- [ ] **Board web server following `src/lfm3_harness/`**: FastAPI, zero-build SPA, **no pydantic v2
-      models** — `roma` has pydantic 1.10 and that is exactly why the harness runs there while
-      `lfm3_openai_server.py` cannot. Live MJPEG/WebRTC preview with overlaid boxes, per-stream FPS
-      and latency, model/variant selector, systemd unit under `deploy/`.
-- [ ] Capability-gate the UI: never advertise a camera or variant that is not actually reachable.
-- **Gate**: live LAN verification on `roma`, two concurrent streams, clean teardown
-      (`PORTS_FREE`, `setDevice=0`, clean `dmesg`).
+- [ ] `deploy/yolo26.service` + `start_roma_yolo26.sh` following the harness deploy pattern;
+      document `sudo`/udev needs for `/dev/npu*`.
+- [ ] Tests: offline host suite with a mock daemon **plus a live `roma` suite** — upload→detect,
+      upload→segment, mask correctness against golden, MJPEG abort, backend-death `502/504`, clean
+      teardown.
+- **Gate**: live LAN verification on `roma` for both tasks; UI renders masks correctly for a known
+      image; unsupported task/variant rejected cleanly; two concurrent streams; no Oops;
+      `PORTS_FREE`, `setDevice=0`, clean `dmesg` after teardown.
 
 ---
 
@@ -323,10 +407,13 @@ subtle error costs silicon time.
    fallback for sensitive layers (§5).
 5. **No FPS claim until Phase 0 measures per-submit overhead.** The 41.4%-utilization anchor comes
    from a large model and does not transfer to a nano one.
-6. **Detection only for now.** Segmentation/pose/OBB heads are deferred until detection is measured
-   end to end; each adds output tensors, calibration and verification work. *(Task scope was not
-   explicitly answered — this is the conservative default and is easy to revisit.)*
-7. **Reuse `src/eswin_runtime` and the `lfm3_harness` server pattern.** No new NPU binding layer,
+6. **Detection first, then segmentation** (user request 2026-11-24). Seg is an increment on the same
+   backbone, not a second port, but it is *not* free: the proto tensor makes readback 461× larger
+   than detection e2e (§3.2) and introduces an INT8-only `ConvTranspose`. Pose/OBB remain deferred.
+7. **Two surfaces: a production API and a separate test web UI.** The UI exists to exercise
+   detect/segment by hand on uploaded images and to show golden-vs-NPU side by side; the API is what
+   production callers use. Both board-side, both on the `lfm3_harness` pattern.
+8. **Reuse `src/eswin_runtime` and the `lfm3_harness` server pattern.** No new NPU binding layer,
    no new web framework.
 
 ---
@@ -336,6 +423,7 @@ subtle error costs silicon time.
 | Artifact | How to regenerate |
 | :--- | :--- |
 | `bakeoff/inventory.json` | `python bakeoff/export_and_inventory.py --models yolo26n yolo26s yolo11n --opset 13` (on the 3090) |
+| `bakeoff/inventory_seg.json` | `python bakeoff/export_and_inventory.py --models yolo26n-seg yolo11n-seg --opset 13` |
 | `bakeoff/vendor_anchor.json` | `python bakeoff/export_and_inventory.py --models --inspect <vendor yolov3 onnx>` (any host with `onnx`) |
 | GPU box setup | `bakeoff/setup_vision_box.sh` → `~/vision-venv` (torch cu130 + torchvision + ultralytics 8.4.218) |
 
