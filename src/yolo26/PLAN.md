@@ -658,6 +658,14 @@ two orders of magnitude on the head. That work is **Phase M**, now unblocked.
 
 ### Phase J — INT8 on the vision path — **max**
 
+**Status 2026-11-24: NOT met, but the recorded blocker was wrong (§79, §80).** INT8 does **not** wedge
+the driver — that claim is withdrawn. The real fault was `vision_session` sizing INT8 surfaces as
+FP16 (exactly 2×; the driver said `io_tensor_size 224 != tensor_size 112`). **INT8 IO is now
+implemented and verified**: `io_bytes 1` + `in_scale` + per-out `scale`, finite output, and the FP16
+control on the same graph/input/golden passes at 8.01e-08. A **separate** accuracy gap remains
+(rel-L2 0.806 on one conv, atom sweep does not fix it); cause not isolated.
+
+
 INT8 compiles but **submitting wedges the driver globally**, requiring a reboot (§54). Weights are
 not the suspect: on the LLM path INT8 weights were innocent and activation/boundary quantization
 was what collapsed accuracy.
@@ -674,6 +682,14 @@ was what collapsed accuracy.
 
 ### Phase K — Resolution gate: load above 416 — **max**
 
+**Status 2026-11-24: SOLVED — gate MET (§77).** ">416 does not load" was the **three-output fused
+build**, not resolution. Identical 167-node graphs: fused loads at 416 **and 480**, fails at 512;
+the **one-output-per-loadable split loads, runs and PASSES at 512 and 640** (640 distances
+2.21e-04 / 7.18e-04 / 2.34e-03 — 4–8× *better* than 416). Depth bisect confirmed it: 512 prefixes with
+one output all load. **Still owed**: re-run the F and G accuracy gates at 640, and rebuild the head
+branches / rescale chains at 640.
+
+
 The head-cut trunk loads and runs at **416** but fails at **512 and 640** with
 `dla_get_sram_address fail` / `dsp_tensor_unfold bad memory type 1`. Two mechanisms were
 hypothesised and **both falsified** (DSP-op-in-SRAM, Resize-split-across-tasks); `--first-level`,
@@ -689,6 +705,14 @@ vendor's own choice of 416.
       the 416 mAP does not transfer.
 
 ### Phase L — YOLO26 proper: C2PSA and TopK off the NPU path — **max**
+
+**Status 2026-11-24: NOT met — NPU route blocked with minimal reproducers (§78).** YOLO26n has **two**
+attention blocks (backbone `/model.10/` and one **inside the head** `/model.22/`). EsAAC cannot compile
+**Softmax alone** (SIGSEGV 139) or **MatMul alone with the weight as an initializer** (abort 134,
+`MemoryAllocator.cc:212 type != NONE_TYPE`), while **Transpose alone compiles** (positive control).
+TopK is not involved on the one-to-many export. The host/DSP-attention split route is identified and
+the split points are known (`isolate_attention.py`), but it is **unimplemented work**, not a flag.
+
 
 **Scope honesty**: every measured result so far is **yolov8n / yolov8n-seg**. YOLO26 is the chosen
 target (§8.1) and still does not compile: C2PSA attention tiling
@@ -753,6 +777,13 @@ assembly is 3.14 ms of a 162.7 ms host cost, so the proto convs (159.5 ms) are t
 
 ### Phase N — Video, USB camera, stream concurrency — **flash** (**max** for zero-copy MMZ)
 
+**Status 2026-11-24: NOT STARTED.** No streaming endpoint, no capture source, no UI live view. Board
+readiness was checked and is favourable (USB host live, `uvcvideo.ko` ships for the running kernel,
+cv2 built with v4l/v4l2, kernel headers present so `v4l2loopback-dkms` is viable) — but **no camera is
+attached**, so N2 cannot close on hardware. N1 (file/directory source) and N3 (RTSP) are testable
+today and are the right starting point. Nothing in this phase has been built.
+
+
 "Camera" here means **a live capture source feeding the same pipeline**, as opposed to one uploaded
 image. The earlier wording lumped two different things together; they are separated below.
 
@@ -790,6 +821,12 @@ image. The earlier wording lumped two different things together; they are separa
       the V4L2 plumbing but not UVC format negotiation or USB bandwidth behaviour.
 
 ### Phase O — Test-bench & service completeness — **flash** (**max** for the cold-start diagnosis)
+
+**Status 2026-11-24: NOT STARTED.** The golden-vs-NPU panel, variant selector, `yolo26_app` CLI and
+`POST /v1/infer` are unbuilt, and the first-request cold-start stall is still an **observation, not a
+diagnosis** — warmup and the 504 timeout only hide it. The existing detect/segment API and UI from
+Phase H are unchanged and still pass their suites.
+
 
 - [ ] **Golden-vs-NPU side-by-side panel**: upload once, show the 3090 FP32 reference beside the
       board result with per-output cosine, making the differential gate visible instead of a log line.
