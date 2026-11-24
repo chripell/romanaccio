@@ -28,6 +28,8 @@ def main() -> int:
     p.add_argument("--C", type=int, default=80)
     p.add_argument("--HW", type=int, default=26)
     p.add_argument("--out-dir", type=Path, default=Path("abl"))
+    p.add_argument("--conv-only", action="store_true",
+                   help="emit Conv WITHOUT SiLU, so a host rescale can sit before the activation")
     p.add_argument("--scales", type=float, nargs="*", default=[],
                    help="also emit REAL-weight variants scaled by these factors (random input). "
                         "SiLU is nonlinear so each gets its OWN golden; we compare NPU-vs-ORT "
@@ -52,22 +54,29 @@ def main() -> int:
 
     a.out_dir.mkdir(parents=True, exist_ok=True)
     so = ort.SessionOptions(); so.intra_op_num_threads = 4
-    variants = [("rr", qw, qb, rand_x), ("Rr", rw, rb, rand_x),
-                ("rR", qw, qb, real_x), ("RR", rw, rb, real_x)]
-    for s in a.scales:
-        # Bias scaled with the weights so the pre-activation shape is preserved, just smaller.
-        variants.append((f"m{s:g}", (rw * s).astype(np.float32),
-                         (rb * s).astype(np.float32), rand_x))
+    if a.conv_only:
+        # Conv WITHOUT the activation, so a host rescale can sit between conv and SiLU (§71.1).
+        variants = [(f"co{s:g}", (rw * s).astype(np.float32), (rb * s).astype(np.float32), rand_x)
+                    for s in (a.scales or [1.0])]
+    else:
+        variants = [("rr", qw, qb, rand_x), ("Rr", rw, rb, rand_x),
+                    ("rR", qw, qb, real_x), ("RR", rw, rb, real_x)]
+        for s in a.scales:
+            # Bias scaled with the weights so the pre-activation shape is preserved, just smaller.
+            variants.append((f"m{s:g}", (rw * s).astype(np.float32),
+                             (rb * s).astype(np.float32), rand_x))
     for tag, w, b, x in variants:
         name = f"cs{a.C}_{tag}"
+        nodes = [helper.make_node("Conv", ["x", "w", "b"], ["c"], kernel_shape=[3, 3],
+                                  strides=[1, 1], pads=[1, 1, 1, 1])]
+        if not a.conv_only:
+            nodes += [helper.make_node("Sigmoid", ["c"], ["s"]),
+                      helper.make_node("Mul", ["c", "s"], ["y"])]
         g = helper.make_graph(
-            [helper.make_node("Conv", ["x", "w", "b"], ["c"], kernel_shape=[3, 3],
-                              strides=[1, 1], pads=[1, 1, 1, 1]),
-             helper.make_node("Sigmoid", ["c"], ["s"]),
-             helper.make_node("Mul", ["c", "s"], ["y"])],
+            nodes,
             name,
             [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, a.C, a.HW, a.HW])],
-            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, a.C, a.HW, a.HW])],
+            [helper.make_tensor_value_info("c" if a.conv_only else "y", TensorProto.FLOAT, [1, a.C, a.HW, a.HW])],
             initializer=[numpy_helper.from_array(w, name="w"),
                          numpy_helper.from_array(b, name="b")])
         mm = helper.make_model(g, opset_imports=[helper.make_opsetid("", 13)])
@@ -79,7 +88,7 @@ def main() -> int:
                                  providers=["CPUExecutionProvider"])
         y = s.run(None, {"x": x})[0]
         (a.out_dir / f"{name}_gold.bin").write_bytes(y.astype(np.float16).tobytes())
-        print(f"{name}: ops Conv+Sigmoid+Mul  out {y.shape}  "
+        print(f"{name}: ops {'Conv' if a.conv_only else 'Conv+Sigmoid+Mul'}  out {y.shape}  "
               f"range [{y.min():.3f},{y.max():.3f}]")
     return 0
 

@@ -5030,3 +5030,42 @@ input statistics (§70) — before the magnitude mechanism was isolated (§70–
 **The head stays on the CPU**, now for a measured reason: as trained, these weights lose ~40%
 relative L2 on the FP16 array. Whether to pursue the split-rescale design is a cost/benefit question,
 not a correctness one.
+
+---
+
+## 72. Split-rescale priced: numerically sound, but the host activation is the cost, not the NPU
+
+Built the §71.1 design for one stage: `cs80_co0.0625` = Conv **without** SiLU, real `c31_s1` weights
+and bias × 1/16, random input, own ORT golden. Compile exit 0, `has no graph` = 0.
+
+| term | measured |
+| :--- | :--- |
+| NPU conv accuracy at atom-4 | **rel-L2 0.000362 — PASS** (atom 0: 0.989, atom 16: 0.993) |
+| NPU submit | **0.1794 ms** (mean of 20) |
+| host rescale ×16 + SiLU, **numpy**, 54080 elems | **2.560 ms/call** |
+
+**The fix works numerically.** Scaling the weights and putting the rescale before the activation
+makes the conv exact, exactly as §71 predicted.
+
+**But the host activation dominates.** 2.56 ms for one stage's SiLU is more than the *entire* six-
+branch NPU head (~2.5 ms, §66). Naive numpy `exp` is the bottleneck, not the array.
+
+### 72.1 What this does and does not license
+
+- **Measured**: one stage, numpy activation, submit time.
+- **NOT measured**: (a) the same activation in **C++ with OpenMP** — the existing head's `conv()`
+  fuses SiLU into the channel loop and is far faster than a standalone numpy pass, so 2.56 ms is an
+  upper bound for a naive implementation, **not** the design's real cost; (b) the **in-process MMZ
+  readback** per stage (the tool's file dump is not representative); (c) how many stages actually
+  need the treatment — §66 shows scale 0 is already exact, so it is not all 18.
+- Therefore **no end-to-end speed claim is made.** The honest statement is: the correctness problem
+  is solved, and the remaining question is whether a C++ rescale+SiLU pass plus readback per affected
+  stage beats the 414 ms CPU head. That needs the three unmeasured terms above.
+
+A cheap next step is to add the rescale+SiLU to the existing C++ head path (it already has the
+vectorised activation and OpenMP), count the affected stages by running each branch's stages at
+their measured best atom, and then compare end-to-end. Until then the CPU head stays.
+
+**Note**: `np.exp` overflowed on large negative pre-activations during the timing loop. It does not
+change the result (SiLU → 0 there) but a production host activation should use the numerically
+stable form, as the C++ path already does.
