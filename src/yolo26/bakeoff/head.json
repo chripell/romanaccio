@@ -1,0 +1,45 @@
+{
+  "src": "/run/host-wayland/simulator-ipc/yolo26_work/yolov8n_416.onnx",
+  "out": "/run/host-wayland/simulator-ipc/yolo26_work/head.onnx",
+  "head_prefix": "/model.22/",
+  "nodes": 66,
+  "inputs": [
+    {
+      "name": "/model.15/cv2/act/Mul_output_0",
+      "shape": [
+        1,
+        64,
+        52,
+        52
+      ]
+    },
+    {
+      "name": "/model.18/cv2/act/Mul_output_0",
+      "shape": [
+        1,
+        128,
+        26,
+        26
+      ]
+    },
+    {
+      "name": "/model.21/cv2/act/Mul_output_0",
+      "shape": [
+        1,
+        256,
+        13,
+        13
+      ]
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output0",
+      "shape": [
+        1,
+        84,
+        3549
+      ]
+    }
+  ]
+}
