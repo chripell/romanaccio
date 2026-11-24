@@ -1,0 +1,278 @@
+/**
+ * @file vision_session.cpp
+ * @brief Phase C vision engine: run a set of single-output loadables over one staged input.
+ *
+ * Encodes the conventions that were measured the hard way, so callers do not re-derive them:
+ *
+ *  1. **One output per loadable.** A multi-output build mis-lays-out its surfaces: the same
+ *     yolov8n trunk gave P3 0.998 / P4 0.624 / P5 0.044 fused, but 0.99821 / 0.99562 / 0.99000
+ *     split (FINDINGS §55.18). Use `bakeoff/split_outputs.py` to produce the loadables.
+ *  2. **Input staging.** A multi-channel conv input must be contiguous channel atoms
+ *     `[C/A,H,W,A]` (A=4 measured); a C=3 image input stays NCHW (§55.13). `in_atom` in the
+ *     manifest selects this; 0 means leave NCHW.
+ *  3. **Outputs are plain NCHW** for single-output builds (§55.18).
+ *  4. **Entry-sized output allocations** (2 MiB) with the descriptor carrying the true tensor
+ *     size — shrinking to the write extent broke first-run determinism (§45.3).
+ *  5. **Never trust a degenerate output.** All-zero / non-finite is a hard failure, because
+ *     `eswin-sim` silently bypasses compute on these loadables (§54.5).
+ *
+ * Manifest is plain `key value...` lines (no JSON dependency, matching the repo's style):
+ *
+ *   in_atom 0
+ *   input   image.bin 3 416 416
+ *   out     p3 only_p3_npu_b1.model 64 52 52
+ *   out     p4 only_p4_npu_b1.model 128 26 26
+ *   out     p5 only_p5_npu_b1.model 256 13 13
+ *
+ * Build (board): make CROSS_COMPILE=riscv64-linux-gnu- build/vision_session
+ * Run:  sudo LD_LIBRARY_PATH=build ./build/vision_session pkg/manifest.txt --out-dir dumps
+ *       ... --verify-golden golden/   (expects golden/<name>.bin, FP16 NCHW)
+ */
+
+#include "../src/backend/driver_wrapper.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+using namespace eswin;
+
+namespace {
+
+constexpr size_t kEntrySize = 2u * 1024u * 1024u;
+
+struct OutSpec {
+    std::string name, path;
+    int C = 0, H = 0, W = 0;
+    size_t bytes() const { return static_cast<size_t>(C) * H * W * 2; }
+};
+
+struct Manifest {
+    int in_atom = 0;
+    std::string input_path;
+    int in_C = 0, in_H = 0, in_W = 0;
+    std::vector<OutSpec> outs;
+};
+
+Manifest read_manifest(const std::string &path) {
+    std::ifstream f(path);
+    if (!f) { std::printf("FAIL: cannot open manifest %s\n", path.c_str()); std::exit(1); }
+    Manifest m;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream ss(line);
+        std::string key;
+        ss >> key;
+        if (key == "in_atom") {
+            ss >> m.in_atom;
+        } else if (key == "input") {
+            ss >> m.input_path >> m.in_C >> m.in_H >> m.in_W;
+        } else if (key == "out") {
+            OutSpec o;
+            ss >> o.name >> o.path >> o.C >> o.H >> o.W;
+            m.outs.push_back(o);
+        } else {
+            std::printf("FAIL: unknown manifest key '%s'\n", key.c_str());
+            std::exit(1);
+        }
+    }
+    if (m.input_path.empty() || m.outs.empty()) {
+        std::printf("FAIL: manifest needs an input and at least one out\n");
+        std::exit(1);
+    }
+    return m;
+}
+
+float h2f(uint16_t h) {
+    uint32_t sign = (h >> 15) & 1, exp = (h >> 10) & 0x1F, man = h & 0x3FF, bits;
+    if (exp == 0) {
+        if (man == 0) bits = sign << 31;
+        else {
+            exp = 127 - 15 + 1;
+            while (!(man & 0x400)) { man <<= 1; --exp; }
+            bits = (sign << 31) | (exp << 23) | ((man & 0x3FF) << 13);
+        }
+    } else if (exp == 31) bits = (sign << 31) | 0x7F800000u | (man << 13);
+    else bits = (sign << 31) | ((exp + 127 - 15) << 23) | (man << 13);
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+// NCHW -> contiguous channel atoms [C/A,H,W,A]. Only valid when C%A==0.
+std::vector<uint16_t> to_atoms(const std::vector<uint16_t> &src, int C, int H, int W, int A) {
+    std::vector<uint16_t> dst(src.size());
+    const int na = C / A;
+    for (int cg = 0; cg < na; ++cg)
+        for (int h = 0; h < H; ++h)
+            for (int w = 0; w < W; ++w)
+                for (int a = 0; a < A; ++a)
+                    dst[((static_cast<size_t>(cg) * H + h) * W + w) * A + a] =
+                        src[(static_cast<size_t>(cg * A + a) * H + h) * W + w];
+    return dst;
+}
+
+bool read_file(const std::string &p, std::vector<uint16_t> &dst, size_t expect) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) { std::printf("FAIL: cannot open %s\n", p.c_str()); return false; }
+    dst.resize(expect / 2);
+    f.read(reinterpret_cast<char *>(dst.data()), static_cast<std::streamsize>(expect));
+    if (static_cast<size_t>(f.gcount()) != expect) {
+        std::printf("FAIL: %s has %lld bytes, expected %zu\n", p.c_str(),
+                    static_cast<long long>(f.gcount()), expect);
+        return false;
+    }
+    return true;
+}
+
+double cosine(const uint16_t *a, const uint16_t *b, size_t n) {
+    double dot = 0, na = 0, nb = 0;
+    for (size_t i = 0; i < n; ++i) {
+        double x = h2f(a[i]), y = h2f(b[i]);
+        if (!std::isfinite(x) || !std::isfinite(y)) return std::nan("");
+        dot += x * y; na += x * x; nb += y * y;
+    }
+    if (na <= 0 || nb <= 0) return std::nan("");
+    return dot / (std::sqrt(na) * std::sqrt(nb));
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        std::printf("usage: %s <manifest> [--out-dir DIR] [--verify-golden DIR] [--iters N]\n",
+                    argv[0]);
+        return 2;
+    }
+    std::string out_dir = ".", golden_dir;
+    int iters = 1;
+    for (int i = 2; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--out-dir") && i + 1 < argc) out_dir = argv[++i];
+        else if (!std::strcmp(argv[i], "--verify-golden") && i + 1 < argc) golden_dir = argv[++i];
+        else if (!std::strcmp(argv[i], "--iters") && i + 1 < argc) iters = std::atoi(argv[++i]);
+        else { std::printf("FAIL: unknown option %s\n", argv[i]); return 2; }
+    }
+
+    Manifest m = read_manifest(argv[1]);
+    EswinDriver &drv = EswinDriver::instance();
+    if (!drv.initialize()) { std::printf("SKIP: no NPU hardware\n"); return 2; }
+    // Init ordering is mandatory: device count before set_device/load/prepare.
+    if (drv.set_device(0) != 0) { std::printf("FAIL: set_device(0)\n"); return 1; }
+
+    const size_t in_bytes = static_cast<size_t>(m.in_C) * m.in_H * m.in_W * 2;
+    std::vector<uint16_t> raw;
+    if (!read_file(m.input_path, raw, in_bytes)) return 1;
+    if (m.in_atom > 0) {
+        if (m.in_C % m.in_atom) {
+            std::printf("FAIL: in_atom %d does not divide C=%d\n", m.in_atom, m.in_C);
+            return 1;
+        }
+        raw = to_atoms(raw, m.in_C, m.in_H, m.in_W, m.in_atom);
+        std::printf("input staged as contiguous atom-%d\n", m.in_atom);
+    } else {
+        std::printf("input staged NCHW\n");
+    }
+
+    uint64_t in_fd = 0;
+    if (drv.mem_alloc(&in_fd, (in_bytes + 4095) & ~4095ull, CacheMode::Cached,
+                      "mmz_nid_0_part_0") != 0) {
+        std::printf("FAIL: mem_alloc input\n"); return 1;
+    }
+    void *in_va = drv.mem_mmap(in_fd, (in_bytes + 4095) & ~4095ull, CacheMode::Cached);
+    if (!in_va) { std::printf("FAIL: mem_mmap input\n"); return 1; }
+    std::memcpy(in_va, raw.data(), in_bytes);
+    drv.mem_flush_cache(in_fd);   // flush AFTER staging, BEFORE submit (§44 write-back)
+
+    // Load and prepare EVERY loadable before submitting any. Submitting-then-unloading in a loop
+    // makes only the first loadable produce output (the rest read back all-zero), independent of
+    // order — measured 2026-11-24. Keeping them all resident across the submits avoids it.
+    struct Live { const OutSpec *spec; uint64_t fd; void *va; uint32_t mid; DevBuf od; };
+    std::vector<Live> live;
+    int failures = 0;
+    for (const auto &o : m.outs) {
+        Live L{};
+        L.spec = &o;
+        if (drv.mem_alloc(&L.fd, kEntrySize, CacheMode::Cached, "mmz_nid_0_part_0") != 0) {
+            std::printf("FAIL: mem_alloc %s\n", o.name.c_str()); ++failures; continue;
+        }
+        L.va = drv.mem_mmap(L.fd, kEntrySize, CacheMode::Cached);
+        if (!L.va) { std::printf("FAIL: mem_mmap %s\n", o.name.c_str()); ++failures; continue; }
+        std::memset(L.va, 0, kEntrySize);
+        drv.mem_flush_cache(L.fd);
+        int rc = drv.load_model(&L.mid, o.path);
+        if (rc != 0) {
+            std::printf("FAIL: load %s rc=%d (%s)\n", o.path.c_str(), rc,
+                        EswinDriver::decode_error(rc).c_str());
+            ++failures; drv.mem_free(L.fd); continue;
+        }
+        DevBuf id{in_fd, 0, in_bytes, 0};
+        L.od = DevBuf{L.fd, 0, o.bytes(), 0};
+        if (drv.prepare_dev_buf(&id) != 0 || drv.prepare_dev_buf(&L.od) != 0) {
+            std::printf("FAIL: prepare %s\n", o.name.c_str());
+            ++failures; drv.unload_model(L.mid); drv.mem_free(L.fd); continue;
+        }
+        live.push_back(L);
+    }
+
+    for (const auto &L : live) {
+        const OutSpec &o = *L.spec;
+        DevBuf id{in_fd, 0, in_bytes, 0};
+        NpuTask t;
+        std::memset(&t, 0, sizeof(t));
+        t.taskId = 1; t.modelId = L.mid;
+        t.inputFdNum = 1; t.inputFd[0] = id;
+        t.outputFdNum = 1; t.outputFd[0] = L.od;
+        int rc = 0;
+        for (int it = 0; it < iters; ++it) {
+            std::memset(&t.sdkPrivate, 0, sizeof(t.sdkPrivate));
+            t.state = 0;
+            rc = drv.submit_task(&t, 1);
+            if (rc != 0) {
+                std::printf("FAIL: submit %s rc=%d (%s)\n", o.name.c_str(), rc,
+                            EswinDriver::decode_error(rc).c_str());
+                ++failures; break;
+            }
+        }
+        if (rc != 0) continue;
+        const uint16_t *p = static_cast<const uint16_t *>(L.va);
+        const size_t n = o.bytes() / 2;
+        bool any = false, finite = true;
+        for (size_t i = 0; i < n; ++i) {
+            float v = h2f(p[i]);
+            if (!std::isfinite(v)) finite = false;
+            if (v != 0.0f) any = true;
+        }
+        std::string dump = out_dir + "/" + o.name + ".bin";
+        std::ofstream df(dump, std::ios::binary);
+        df.write(reinterpret_cast<const char *>(p), static_cast<std::streamsize>(o.bytes()));
+        df.close();
+        if (!any || !finite) {
+            std::printf("  %-6s %s  DEGENERATE (all_zero=%d finite=%d) -- refusing\n",
+                        o.name.c_str(), dump.c_str(), (int)!any, (int)finite);
+            ++failures;
+        } else if (!golden_dir.empty()) {
+            std::vector<uint16_t> g;
+            if (read_file(golden_dir + "/" + o.name + ".bin", g, o.bytes())) {
+                double c = cosine(p, g.data(), n);
+                bool pass = std::isfinite(c) && (1.0 - c) <= 0.01;
+                std::printf("  %-6s cos=%.10f distance=%.4e %s\n", o.name.c_str(), c,
+                            std::isfinite(c) ? 1.0 - c : std::nan(""), pass ? "PASS" : "FAIL");
+                if (!pass) ++failures;
+            } else ++failures;
+        } else {
+            std::printf("  %-6s %s  %zu B  non-degenerate\n", o.name.c_str(), dump.c_str(),
+                        o.bytes());
+        }
+    }
+    for (const auto &L : live) { drv.unload_model(L.mid); drv.mem_free(L.fd); }
+    drv.mem_free(in_fd);
+    std::printf("%s (%d failure(s))\n", failures ? "FAIL" : "PASS", failures);
+    return failures ? 1 : 0;
+}

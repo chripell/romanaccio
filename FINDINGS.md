@@ -3919,3 +3919,40 @@ loadable-per-component structure. Residency is not a concern (3 loadables agains
 **Superseded claims**: §55.15's "MaxPool mis-computes" stands only for the *isolated* MaxPool probes;
 it is not established inside the trunk. §55.16's zero buffers and §55.17's concat/conv gap are
 explained by multi-output compilation rather than by a defective op.
+
+## 56. Phase C — vision engine runs all three loadables in one process, verified against golden
+
+`src/eswin_runtime/tools/vision_session.cpp` (+ `make build/vision_session`, host and
+`CROSS_COMPILE=riscv64-linux-gnu-` both clean, no warnings). It takes a plain-text manifest and
+encodes the conventions measured in §55 so callers do not re-derive them: optional contiguous
+atom-N input staging, NCHW output, entry-sized 2 MiB output allocations with true-size descriptors,
+flush after staging and before submit, and a hard refusal on all-zero/non-finite output.
+
+### 56.1 Load and prepare ALL loadables before submitting ANY
+
+First version looped `load → prepare → submit → read → unload` per loadable. Result: **only the first
+loadable produced output; every later one read back all-zero**, and it was order-independent —
+reversing the manifest to `p5,p4,p3` made p5 pass and p4/p3 zero. Each loadable run alone in its own
+process passed. So it is the sequential load/unload cycle, not the model or the ordering.
+
+Restructured to **load+prepare everything, then submit each, then unload all**. Same three
+loadables, one process, `--iters 2`:
+
+| output | cosine | distance | gate |
+| :--- | ---: | ---: | :--- |
+| p3 | 0.9982144769 | 1.7855e-03 | **PASS** |
+| p4 | 0.9956232184 | 4.3768e-03 | **PASS** |
+| p5 | 0.9900013928 | 9.9986e-03 | **PASS** |
+
+`PASS (0 failure(s))`. This matches the §55.18 single-output-loadable recipe and confirms it works
+through a real engine rather than one probe process per output.
+
+**Rule for the runtime**: do not interleave `unload_model` with further submits in a session. Keep
+the working set resident for the session's lifetime — consistent with the existing
+`WorkerPool`/`WorkerDaemon` design, and well inside the 62-model/die ceiling at 3 loadables.
+
+### 56.2 Status
+
+Phase C's engine skeleton is in place and verified on silicon. Still open in C: the host detection
+head (the compiled graphs stop at feature maps), and wiring this through the `es_model_*` C ABI
+rather than a standalone tool. P5 remains marginal at 9.9986e-03 against a 1e-02 gate.

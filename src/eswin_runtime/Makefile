@@ -55,6 +55,7 @@ TEST_SLICE     = $(BUILD_DIR)/test_buffer_slice
 TEST_PCACHE    = $(BUILD_DIR)/test_prefix_cache
 TOOL_FETCH     = $(BUILD_DIR)/eswin-fetch
 TOOL_CHAT      = $(BUILD_DIR)/eswin-chat
+TOOL_VISION    = $(BUILD_DIR)/vision_session
 
 .PHONY: all test clean
 
@@ -90,6 +91,11 @@ $(TOOL_FETCH): tools/eswin_fetch.cpp $(OBJS)
 	@echo "Built: $@"
 
 $(TOOL_CHAT): tools/eswin_chat.cpp $(OBJS)
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $< $(OBJS) -o $@ $(LDFLAGS)
+	@echo "Built: $@"
+
+$(TOOL_VISION): tools/vision_session.cpp $(OBJS)
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< $(OBJS) -o $@ $(LDFLAGS)
 	@echo "Built: $@"
