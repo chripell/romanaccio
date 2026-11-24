@@ -4387,3 +4387,41 @@ iou 0.65.
 
 **Scope**: 100 images, one resolution (416), FP16, yolov8n. Not the full 5,000-image val set, not
 YOLO26, not INT8. The gate is met for this configuration.
+
+## 61. Phase G — segmentation: trunk passes, but the proto's ConvTranspose HANGS and wedges the driver
+
+Worked with **yolov8n-seg**, not the plan's YOLO26n-seg: YOLO26's C2PSA still does not compile
+(§53.3), so yolov8n-seg is the model that can actually run. Recorded rather than silently substituted.
+
+Export at 416/opset 13: outputs `[1,116,3549]` (det + 32 mask coefficients) and proto
+`[1,32,104,104]`; 757,796 readback elements/frame. Proto branch is
+`cv1(conv+SiLU) → ConvTranspose(×2) → cv2(conv+SiLU) → cv3(conv+SiLU)`.
+
+**Compiles**: all four loadables — three single-output trunk splits plus the whole proto branch —
+exit 0 with `has no graph` = 0. **ConvTranspose did not block compilation**, contrary to the plan's
+concern (§3.2 was about INT8-only DSP kernels; FP16 compiles).
+
+**Seg trunk on silicon — PASS**, and tighter than the detection trunk:
+
+| output | cosine | distance |
+| :--- | ---: | ---: |
+| p3 | 0.9984151687 | 1.58e-03 |
+| p4 | 0.9970395071 | 2.96e-03 |
+| p5 | 0.9951413492 | 4.86e-03 |
+
+**Proto on silicon — HANG.** The submit never returned (killed at 411 s). `dmesg` showed DSP domains
+powering on (`D0_DSP1/DSP2 power on tbu`) and no error line. **The wedge was global**: afterwards the
+seg trunk also hung, so a **reboot was required** (pre-authorized). After reboot the seg trunk passes
+again with identical numbers.
+
+So **ConvTranspose compiles but is not usable at run time** on this path — a compile-time exit 0 is
+once again not evidence of a working op. The plan's "resolve ConvTranspose" item is answered: not by
+quantizing it, but by **not running it on the NPU**.
+
+**Next**: split the proto into `cv1` (NPU) → **host 2× upsample** → `cv2+cv3` (NPU). A 2× nearest
+upsample of 32×52×52 is a cheap memory operation on the P550, and it removes the DSP dependency
+entirely. Mask assembly also stays on the host, consistent with the CPU-head decision.
+
+**Note on my own check**: `dmesg | grep -ciE "oops|BUG:"` returned 1 after reboot, which was
+`ramoops@fff00000` — a reserved-memory node name, not a fault. Use `Oops:` / `kernel BUG` rather than
+a bare `oops` substring.
