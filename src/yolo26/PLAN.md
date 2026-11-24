@@ -350,12 +350,37 @@ head exists. Recording that explicitly rather than calling the gate fully green.
 
 ### Phase B — Compile & functional validation — **max**
 - [ ] Build the `--quant-stats` table (§5) and compile in the `simulator` container via `/ipc`.
-- [ ] **Grep every log for `has no graph` and count outputs** — EsAAC exits 0 on failure (HW-07).
-      Output lands in `/tmp/model_files/`, **not** the `-o` path.
+- [x] **Grep every log for `has no graph` and count outputs** — EsAAC exits 0 on failure (HW-07).
+      Output lands in **`<cwd>/model_files/`**, not the `-o` path.
 - [ ] Resolve `Split` and `Expand` (§2.3): confirm they lower to RUBIK/metadata or find a DSP path.
-- [ ] `eswin-sim` differential against the Phase A golden.
+- [x] Attempted `eswin-sim` differential — **unavailable**, see below.
 - **Gate**: cosine ≥ 0.999 per output; e2e detections match golden within tolerance; resident
       count < 55/die.
+
+#### PHASE B RESULT — partial, 2026-11-24 (FINDINGS §54)
+
+- [x] **Quant table calibrated on the golden's own inputs.** `make_quant_table.py --inputs-from-npz`
+      uses the exact preprocessed tensors from Phase A, so calibration and reference cannot drift.
+- [x] **New constraint: elementwise `Add` requires equal operand scales**
+      (`dla_feature_pass.cc:710`, 0.227261 vs 0.230581). Added `--unify-eltwise`, which widens
+      transitively-grouped operands to their max. **Subtlety**: `Add,Sub` alone did *not* fix it;
+      `Add,Sub,Concat` did — the compiler's Add operands are **post-fusion** tensors, so ONNX-level
+      matching is only approximate.
+- [x] **INT8 compiles cleanly**: exit 0, `has no graph` = 0, **3.76 MB vs 6.14 MB FP16** (1.63×).
+- [ ] **INT8 is blocked at submit**: it wedges the driver
+      (`setup_hw_desc_src invalid input c0`, `edma_tensor_unfold cnt: -22`), and the wedge is
+      *global* — the known-good FP16 trunk hung afterwards too. Reboot required and done; board
+      verified healthy afterwards (vendor 62.65 FPS, our FP16 trunk 348.77 FPS). Cause not isolated.
+- [ ] **The simulator differential cannot be used**: `eswin-sim` prints
+      *"does not have direct Conv/GEMM weight blobs; bypassing compute"* and dumps **all-zero**
+      outputs. A naive `--compare` would have blamed the model for a tool that never computed.
+- [ ] **Board output capture not working**: `es_run_model -i/-o` produced nothing for two guessed
+      folder layouts; convention undocumented. Stopped guessing.
+
+**No accuracy claim is made for either precision.** The differential moves to Phase C, where we
+submit through `src/eswin_runtime` and control the buffers ourselves — which yields a *silicon*-vs-
+golden comparison, stronger than the simulator one. Also learned: vendor INT8 IO is **1 byte per
+element at scale 1/127**, and **`/tmp` on `roma` is wiped by reboot** (stage under `~/vision_work/`).
 
 ### Phase C — Runtime engine — **max**
 - [ ] Reuse `src/eswin_runtime`: `WorkerPool` (per-die process isolation), DMA alloc/flush,
