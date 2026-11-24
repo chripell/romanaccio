@@ -63,6 +63,13 @@ struct OutSpec {
     // Trunk outputs are NCHW, so they must be staged before being fed back into the array.
     std::string from;
     int atom = 0;
+    // Host post-processing applied to THIS output right after its submit, before anything reads it
+    // (dump, golden check, or a downstream chain). The split-rescale design needs it: weights are
+    // scaled by 1/s so the FP16 array stays accurate, and the activation must see the unscaled
+    // pre-activation, because SiLU(w*x/s) != SiLU(w*x)/s (FINDINGS §71.1).
+    float post_scale = 0.0f;   // 0 = none
+    int post_silu = 0;
+    int depth = 0;             // dependency level, filled by read_manifest
     size_t bytes() const { return static_cast<size_t>(C) * H * W * 2; }
 };
 
@@ -99,7 +106,7 @@ Manifest read_manifest(const std::string &path) {
             ss >> o.name >> o.path >> o.C >> o.H >> o.W;
             m.outs.push_back(o);
         } else if (key == "chain") {
-            // chain NAME MODEL C H W from SRC atom A
+            // chain NAME MODEL C H W from SRC atom A [scale R [silu]]
             OutSpec o;
             std::string kw;
             ss >> o.name >> o.path >> o.C >> o.H >> o.W >> kw >> o.from >> kw >> o.atom;
@@ -107,6 +114,12 @@ Manifest read_manifest(const std::string &path) {
                 std::printf("FAIL: chain needs 'from SRC atom A' (A=0 means plain NCHW), "
                             "got '%s'\n", line.c_str());
                 std::exit(1);
+            }
+            while (ss >> kw) {
+                if (kw == "scale") { if (!(ss >> o.post_scale)) {
+                    std::printf("FAIL: scale needs a value\n"); std::exit(1); } }
+                else if (kw == "silu") o.post_silu = 1;
+                else { std::printf("FAIL: unknown chain option '%s'\n", kw.c_str()); std::exit(1); }
             }
             m.outs.push_back(o);
         } else {
@@ -127,18 +140,50 @@ Manifest read_manifest(const std::string &path) {
                         o.name.c_str(), o.from.c_str());
             std::exit(1);
         }
-        if (!src->from.empty()) {
-            std::printf("FAIL: chain %s sources another chain (%s); only one chained stage is "
-                        "supported\n", o.name.c_str(), o.from.c_str());
-            std::exit(1);
-        }
         if (o.atom > 0 && src->C % o.atom) {
             std::printf("FAIL: chain %s atom %d does not divide source C=%d\n",
                         o.name.c_str(), o.atom, src->C);
             std::exit(1);
         }
     }
+    // Dependency depth, so chains can source other chains (a head branch is trunk -> s0 -> s1 -> s2).
+    // Iterate to a fixed point; a cycle leaves a node unresolved and is rejected rather than hung.
+    for (size_t iter = 0; iter <= m.outs.size(); ++iter) {
+        bool changed = false;
+        for (auto &o : m.outs) {
+            if (o.from.empty()) { o.depth = 0; continue; }
+            for (const auto &p : m.outs)
+                if (p.name == o.from && o.depth < p.depth + 1) { o.depth = p.depth + 1; changed = true; }
+        }
+        if (!changed) break;
+        if (iter == m.outs.size()) {
+            std::printf("FAIL: chain dependency cycle\n"); std::exit(1);
+        }
+    }
     return m;
+}
+
+// Round-to-nearest-even float32 -> IEEE half. Only needed to write a host-corrected tensor back
+// into an FP16 DMA surface; the values here are well inside half range (checked by the caller).
+uint16_t f2h(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = static_cast<int32_t>((x >> 23) & 0xFF) - 127 + 15;
+    uint32_t mant = x & 0x7FFFFFu;
+    if (exp >= 0x1F) return static_cast<uint16_t>(sign | 0x7C00u);          // overflow -> inf
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant |= 0x800000u;
+        const uint32_t shift = static_cast<uint32_t>(14 - exp);
+        uint32_t m = mant >> shift;
+        if ((mant >> (shift - 1)) & 1u) ++m;                                // round
+        return static_cast<uint16_t>(sign | m);
+    }
+    uint32_t m = mant >> 13;
+    if (mant & 0x1000u) { ++m; if (m == 0x400u) { m = 0; ++exp; } }
+    if (exp >= 0x1F) return static_cast<uint16_t>(sign | 0x7C00u);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | m);
 }
 
 float h2f(uint16_t h) {
@@ -337,12 +382,14 @@ int main(int argc, char **argv) {
         live.push_back(L);
     }
 
-    // Two passes: file-fed loadables first, then the chained ones fed from those outputs.
-    for (int pass = 0; pass < 2; ++pass) {
+    // One pass per dependency depth: file-fed loadables (depth 0) first, then each chained level.
+    int max_depth = 0;
+    for (const auto &L : live) max_depth = std::max(max_depth, L.spec->depth);
+    for (int pass = 0; pass <= max_depth; ++pass) {
     for (const auto &L : live) {
         const OutSpec &o = *L.spec;
-        if (o.from.empty() != (pass == 0)) continue;
-        if (pass == 1) {
+        if (o.depth != pass) continue;
+        if (!o.from.empty()) {
             const Live *src = nullptr;
             for (const auto &S : live) if (S.spec->name == o.from) src = &S;
             if (!src) { std::printf("FAIL: chain %s source missing\n", o.name.c_str());
@@ -383,6 +430,25 @@ int main(int argc, char **argv) {
             std::chrono::steady_clock::now() - t0).count();
         std::printf("  %-6s die%d %d submits %.3f ms total, %.4f ms/submit\n",
                     o.name.c_str(), die, iters, ms, ms / (iters > 0 ? iters : 1));
+        // Host post-processing, applied in place BEFORE the dump, the golden check and any
+        // downstream chain read this surface, so all three see the corrected tensor (§71.1).
+        double post_ms = 0.0;
+        if (o.post_scale != 0.0f) {
+            uint16_t *q = static_cast<uint16_t *>(L.va);
+            const size_t nn = o.bytes() / 2;
+            const auto p0 = std::chrono::steady_clock::now();
+#pragma omp parallel for schedule(static)
+            for (size_t i = 0; i < nn; ++i) {
+                float v = h2f(q[i]) * o.post_scale;
+                if (o.post_silu) v = v / (1.0f + std::exp(-v));
+                q[i] = f2h(v);
+            }
+            post_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - p0).count();
+            drv.mem_flush_cache(L.fd);   // write-back the corrected lines (HW-02)
+            std::printf("  %-6s host x%g%s %.4f ms\n", o.name.c_str(), o.post_scale,
+                        o.post_silu ? "+SiLU" : "", post_ms);
+        }
         const uint16_t *p = static_cast<const uint16_t *>(L.va);
         const size_t n = o.bytes() / 2;
         bool any = false, finite = true;
@@ -428,7 +494,7 @@ int main(int argc, char **argv) {
                         o.bytes());
         }
     }
-    }   // end two-pass submit
+    }   // end depth-ordered submit passes
     // Optional host Detect head: run it on the maps we just produced and emit detections.
     if (!head_dir.empty()) {
         eswin::vision::HeadWeights hw;

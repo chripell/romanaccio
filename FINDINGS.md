@@ -5154,3 +5154,69 @@ passing to the next stage. Every other stage runs unchanged. The scale factor 1/
 (§71: exact at 0.0625, failing at 0.125), and the host cost is measured (§73).
 
 Head stays on the CPU until that is built and its detections verified against the CPU head.
+
+---
+
+## 75. Phase M accuracy gate MET — the rescaled NPU head reproduces the CPU head's detections
+
+Built the §74.2 design end-to-end: the four failing middle stages run as **conv-only loadables with
+weights and bias × 1/16**, and `vision_session` applies **×16 then SiLU on the host** to that output
+*before* the dump, the golden check, or any downstream chain reads it. Chains now support arbitrary
+dependency depth (trunk → s0 → s1 → s2), ordered by a fixed-point depth pass that rejects cycles.
+
+### 75.1 Per-branch accuracy, against ORT fed the ACTUAL NPU trunk map
+
+| branch | middle stage rel-L2 | branch rel-L2 | was (§66) |
+| :--- | ---: | ---: | ---: |
+| cv2.1 | 0.007321 | **0.003574** | 0.081 |
+| cv3.1 | 0.000535 | **0.000215** | 0.124 |
+| cv2.2 | 0.000460 | **0.000297** | 0.043 |
+| cv3.2 | 0.000781 | **0.000191** | 0.035 |
+
+All four **PASS** a 0.01 rel-L2 gate — a 20–500× error reduction. The middle-stage column is scored
+against the **original unscaled** stage golden, which is the positive control proving `f2h`, the
+rescale and the SiLU are correct rather than merely self-consistent.
+
+**Note on the gate**: scoring the branch against the *golden-map* branch golden gave 0.0147–0.0477
+(FAIL) because that folds the trunk's own FP16 error into the head's score. Re-scoring against ORT
+on the same NPU trunk map — the §66 discipline — is what makes the number attributable.
+
+### 75.2 End-to-end detections match the CPU head
+
+Same image, same trunk maps, `--head-npu` with the rescaled chains:
+
+| | detections (class, score) |
+| :--- | :--- |
+| CPU head | tv .9088, chair .8027, chair .6868, person .6335, vase .4511, clock .3108 |
+| **NPU rescaled** | tv .9089, chair .8027, chair .6868, person .6338, vase .4507, clock .3109 |
+
+**Same six classes, same order. Max score delta 0.00036, max box delta 0.0215 px.** The TV that §66
+lost entirely is back.
+
+### 75.3 Attribution table — every term measured
+
+17 loadables resident (3 trunk + 2 unchanged scale-0 branches + 4×3 split stages), one submit each:
+
+| term | n | total ms |
+| :--- | ---: | ---: |
+| trunk submits (p3/p4/p5) | 3 | 8.503 |
+| head submits | 14 | 4.433 |
+| host ×16+SiLU | 4 | 6.189 |
+| **sum** | | **19.125** |
+
+Head portion = **10.62 ms** against the **414 ms** CPU head → **~39×**. Whole pipeline wall time
+1.529 s including load/prepare of all 17 loadables.
+
+**§73's 0.148 ms host estimate was wrong by 5–18×.** Measured here: 0.691 / 1.231 / 1.538 / 2.729 ms
+per stage. The benchmark used plain float arrays; the real path converts every element FP16→FP32 and
+back with bit manipulation (`h2f`/`f2h`), which dominates. The spread across identical-size stages is
+cold/warm first-touch, not geometry. Optimising the conversion is the obvious next win and is
+**not done**.
+
+### 75.4 Still outstanding in M
+
+- **DSP mask matmul** — untouched; the seg proto and masks still run on the P550, so mask mAP is
+  unchanged at drop 1.099 (§63.4) and there is still no proto readback to attribute.
+- **HW-01 sweep** for the new NPU geometries (the split stages and scaled convs) — not run.
+- The rescaled head is **not** the shipped default; `--head-npu` remains opt-in and the server still
+  uses the CPU head.

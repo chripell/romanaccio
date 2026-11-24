@@ -28,6 +28,9 @@ def main() -> int:
     p.add_argument("--C", type=int, default=80)
     p.add_argument("--HW", type=int, default=26)
     p.add_argument("--out-dir", type=Path, default=Path("abl"))
+    p.add_argument("--real-input", action="store_true",
+                   help="feed the real stage input instead of N(0,1); with --conv-only and a "
+                        "scale, the host-corrected output must match the ORIGINAL stage golden")
     p.add_argument("--conv-only", action="store_true",
                    help="emit Conv WITHOUT SiLU, so a host rescale can sit before the activation")
     p.add_argument("--scales", type=float, nargs="*", default=[],
@@ -56,7 +59,8 @@ def main() -> int:
     so = ort.SessionOptions(); so.intra_op_num_threads = 4
     if a.conv_only:
         # Conv WITHOUT the activation, so a host rescale can sit between conv and SiLU (§71.1).
-        variants = [(f"co{s:g}", (rw * s).astype(np.float32), (rb * s).astype(np.float32), rand_x)
+        variants = [(f"co{s:g}", (rw * s).astype(np.float32), (rb * s).astype(np.float32),
+                     real_x if a.real_input else rand_x)
                     for s in (a.scales or [1.0])]
     else:
         variants = [("rr", qw, qb, rand_x), ("Rr", rw, rb, rand_x),
