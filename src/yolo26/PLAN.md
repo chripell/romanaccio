@@ -471,7 +471,12 @@ directories, the 1×1 conv, both head stages, both stage pairs and all chain3 va
 golden-path == dump-path.
 
 Unaffected: the trunk loadables, end-to-end 8.14e-05, the C++ head numbers, integrity/soak/HW-01,
-and all timings. Head placement on the NPU is an **open** problem, not a diagnosed one.
+and all timings.
+
+**DECISION (user, 2026-11-24): keep the head on the CPU.** NPU head placement is closed as a
+decision, not left as an open investigation. The CPU head is the supported path: 0.414 s/frame,
+box 1.71e-14 / cls 7.59e-12 against the ONNX head. Further NPU-head work would need a fresh,
+correctly-measured diagnosis first — the previous one is retracted (§59).
 
 ### Phase F — Task accuracy — **flash**
 - [ ] mAP50-95 on COCO `val2017` (full or a fixed 1000-image subset), INT8 vs FP32 golden.
