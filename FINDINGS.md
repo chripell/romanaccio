@@ -3882,3 +3882,40 @@ small discrepancy in the trunk's assembled tensor, which the following conv then
 **Next**: tap the trunk's SPPF concat **and** its four operands together in one build, so the
 concat's inputs and output are measured in the same compilation. That shows which operand quarter
 carries the 0.999-vs-0.9999998 discrepancy without crossing builds.
+
+### 55.18 SOLVED for the trunk: one output per loadable — all three tensors pass the gate
+
+Bisection with **single-output prefixes** first showed the pattern: `pre19` (output = P4) scored
+**0.99562 PASS**, while the same P4 in the 3-output trunk scored 0.624 FAIL. Also `pre17` exposed
+`model.16` at 0.746 while `pre18`'s concat *consuming* it scored 0.996 — i.e. an exposed surface can
+disagree with what the internal consumer reads. Both pointed at **multi-output compilation**, not at
+any op.
+
+Direct test: split the trunk into three graphs, each keeping exactly one output
+(`bakeoff/split_outputs.py`), regenerate each golden from its own graph, compile, run. **Fresh
+verification run** (new submits, new dumps, re-scored):
+
+| loadable | output | layout | cosine | distance | gate ≤0.01 |
+| :--- | :--- | :--- | ---: | ---: | :--- |
+| `only_p3` | `/model.15/cv2/act/Mul_output_0` | **NCHW** | **0.9982145205** | 1.79e-03 | **PASS** |
+| `only_p4` | `/model.18/cv2/act/Mul_output_0` | **NCHW** | **0.9956234254** | 4.38e-03 | **PASS** |
+| `only_p5` | `/model.21/cv2/act/Mul_output_0` | **NCHW** | **0.9900023683** | 1.00e-02 | **PASS** |
+
+**All three pass.** Note two things that change the deployment recipe:
+- Single-output builds want **plain NCHW**, not the atom-16 reading the 3-output build needed for P3.
+- **P5 has essentially no margin**: 9.9976e-03 against a 1e-02 gate. It passes, but it is one
+  rounding away from failing and must not be presented as comfortable.
+
+**Mechanism**: adding/removing graph outputs changes EsAAC's fusion and tiling (§55.4), and with
+several outputs the per-output surfaces are not laid out consistently with what the internal
+consumers read. One output per loadable is self-consistent. This also retro-explains the earlier
+"MaxPool outputs are zero" and "model.16 fails" observations as **tapping artifacts**, and it is why
+every isolated component passed while the assembled trunk did not.
+
+**Cost, stated plainly**: the shared backbone is recomputed per output — three passes instead of one.
+That is a throughput trade for correctness, to be measured in Phase E, and it fits the plan's
+loadable-per-component structure. Residency is not a concern (3 loadables against the 62/die ceiling).
+
+**Superseded claims**: §55.15's "MaxPool mis-computes" stands only for the *isolated* MaxPool probes;
+it is not established inside the trunk. §55.16's zero buffers and §55.17's concat/conv gap are
+explained by multi-output compilation rather than by a defective op.
