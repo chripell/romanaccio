@@ -4901,3 +4901,41 @@ narrow and cheap: sweep **Co/Ci = 80** versus 64/96/128 on a *single* 3×3+SiLU 
 weights, to see whether 80 itself is the trigger or whether it needs the real weight statistics.
 
 Head remains on the CPU; the shipped path is untouched.
+
+---
+
+## 69. Width sweep: 80 channels is NOT intrinsically broken — width is ruled out
+
+Single Conv (no activation), random weights, 26×26, ORT golden on the same input
+(`make_chain.py --layers 1` → EsAAC → board). All four compiles exit 0, `has no graph` = 0.
+
+| C | atom 0 | **atom 4** | atom 16 |
+| ---: | ---: | ---: | ---: |
+| 64 | 1.414 | **0.00040 PASS** | 1.419 |
+| **80** | 1.412 | **0.00040 PASS** | 1.419 |
+| 96 | 1.417 | **0.00039 PASS** | 1.410 |
+| 128 | 1.406 | **0.00039 PASS** | 1.410 |
+
+(rel-L2; `max_abs` 0.0039 on every passing row.)
+
+**So the §68 hypothesis is falsified**: an 80-channel 3×3 conv is exact on this array. Width is not
+the trigger, and neither is non-power-of-two channel count.
+
+Two further facts worth keeping:
+- At **26×26** every width prefers **atom-4**, while the §67 probes at **13×13** preferred **NCHW**
+  at the same widths. So the required layout depends on the *grid* too — reinforcing that it is a
+  per-loadable property to be measured, never inferred from kernel or channels.
+- `make_chain.py --layers 1 --silu` emits **Conv only**: `--silu` inserts activations *between*
+  convs, so a 1-layer chain has none. Do not read those results as "conv+SiLU".
+
+**What still separates the passing probe from the failing `c31_s1`** — three differences remain,
+and they are now the whole search space:
+1. **SiLU** — `c31_s1` is Conv+Sigmoid+Mul; this sweep is bare Conv.
+2. **Real weights** — trained head weights vs 0.05-scaled random.
+3. **Real input statistics** — post-SiLU activations (large, skewed) vs N(0,1).
+
+Next probe: add SiLU to the 80-channel single conv (`--layers 2 --silu` gives Conv+SiLU+Conv; a
+1-conv+SiLU graph needs a small explicit builder), then swap in the real `c31_s1` weights and input
+one at a time. That is a three-way ablation, not an open search.
+
+Head remains on the CPU; shipped path untouched.
