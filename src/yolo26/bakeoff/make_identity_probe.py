@@ -40,11 +40,39 @@ def main() -> int:
                    help="instead of tagging activations, bake per-axis tags into the WEIGHTS and "
                         "read them back from the compiled blob with ModelReader. Derives EsAAC's "
                         "weight layout exactly, with no board run and no FP16 value collisions.")
+    p.add_argument("--only-ci", type=int, default=None,
+                   help="build a conv where EVERY output channel reads only input channel j "
+                        "(w[:,j,1,1]=1). With a channel-tagged input the expected output is j on "
+                        "every channel; measuring something else proves the weight's ci index is "
+                        "not honoured. This is the probe that established the channel collapse.")
     p.add_argument("--out-dir", type=Path, default=Path("."))
     args = p.parse_args()
 
     import onnx
     from onnx import TensorProto, helper, numpy_helper
+
+    if args.only_ci is not None:
+        C = args.channels
+        j = args.only_ci
+        w = np.zeros((C, C, 3, 3), np.float32)
+        w[:, j, 1, 1] = 1.0
+        x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, C, args.hw, args.hw])
+        y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, C, args.hw, args.hw])
+        n = helper.make_node("Conv", ["x", "sw"], ["y"], kernel_shape=[3, 3],
+                             strides=[1, 1], pads=[1, 1, 1, 1], name="onlyci")
+        g = helper.make_graph([n], f"onlyci{j}", [x], [y],
+                              initializer=[numpy_helper.from_array(w, name="sw")])
+        m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 13)])
+        m.ir_version = 8
+        onnx.checker.check_model(m)
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        path = args.out_dir / f"onlyci{j}.onnx"
+        onnx.save(m, str(path))
+        cc = np.broadcast_to(np.arange(C, dtype=np.float16)[:, None, None],
+                             (C, args.hw, args.hw))
+        (args.out_dir / "ctag_in.bin").write_bytes(cc[None].tobytes())
+        print(f"[out] {path}  every co reads only ci={j}; feed ctag_in.bin, expect {j} on all channels")
+        return 0
 
     if args.weight_tag:
         Co = Ci = args.channels

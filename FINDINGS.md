@@ -3661,3 +3661,37 @@ passes the 0.01 gate); P4/P5 and all dense convs fail. The fault is now proven t
 statistical fitting. Next: repeat the channel-tag test with C=8/16/64 and with the second weight on
 a *non-adjacent* channel, to map which ci indices are honoured — that turns "wrong channel" into an
 address formula.
+
+### 55.12 PROVEN: the NPU ignores the weight's input-channel index (channel collapse)
+
+Three independent probes, each with **every** output channel reading **only** input channel `j`
+(`w[:, j, 1, 1] = 1`), fed a channel-tagged input (element of channel c equals c, exact in FP16):
+
+| probe | expected out[c] | measured out[c] |
+| :--- | :--- | :--- |
+| `onlyci1` (all co read ci=1) | 1,1,1,1 | **0,1,2,3** |
+| `onlyci2` (all co read ci=2) | 2,2,2,2 | **0,1,2,3** |
+| `onlyci3` (all co read ci=3) | 3,3,3,3 | **0,1,2,3** |
+
+The output is `out[c] = c` **regardless of which input channel the weights select**. Each channel is
+a single unique value, so these are exact integer results, not statistics. Combined with §55.11
+(`two_chans` → `2·c`), this establishes:
+
+> **The NPU reads input channel = output channel and ignores the weight's `ci` index.**
+
+Reproduce: `make_identity_probe.py --channels 4 --hw 52 --only-ci 1|2|3`, compile, feed the
+`ctag_in.bin` it writes, and read the per-channel values.
+
+This is consistent with every tag probe (`two_center` → c, `two_chans` → 2c, `onlyciJ` → c) and with
+the earlier least-squares α≈2 / β≈0 and inflated RMS.
+
+**It does not, however, fully explain the dense case.** Under channel collapse the dense result
+should be a depthwise conv with the ci-summed kernel; measured against the NPU dump that scores
+0.3179 raw / 0.3245 on the interior, and a search over all 64 *fixed* ci choices peaks at 0.180.
+So taps and/or weight-slot selection are also involved, and the tag probes cannot constrain them
+because a channel-tagged input is spatially uniform.
+
+**Objective NOT met.** P3 remains the only real-model tensor passing (0.99821, distance 0.0018);
+P4/P5 and all dense convs fail. The next probe must break the spatial uniformity: use **h/w tags**
+with a *single* nonzero weight at a non-centre tap and a non-diagonal ci, so tap and ci addressing
+can be observed independently.
