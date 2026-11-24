@@ -5330,3 +5330,52 @@ exit 0. Check `nospace` in the log before attributing an EsAAC abort to the grap
 - **Not done**: the accuracy gates have **not** been re-run at 640. §53's mAP and §63's mask mAP are
   416 numbers; the plan requires re-running F and G at the new resolution before quoting them.
 - The head branches and the rescale design (§75) were built at 416 and would need rebuilding at 640.
+
+---
+
+## 78. Phase L — YOLO26's attention primitives are uncompilable by EsAAC. Minimal reproducers, with a control
+
+YOLO26n has **two** attention blocks, not one: `/model.10/m/m.0/attn/` (backbone C2PSA) and
+`/model.22/m.0/m.0.1/attn/` (**inside the head**). Both are 14 nodes, `[1,128,13,13]` in and out,
+ops `Conv, Reshape, Split, Mul, Reshape, Transpose, Conv, MatMul, Softmax, Transpose, MatMul,
+Reshape, Add, Conv` (`bakeoff/isolate_attention.py`). The default export is one-to-many
+(`output0 [1,84,3549]`), so **TopK is not involved** on that path.
+
+### 78.1 Isolated blocks and single ops
+
+| graph | exit | reason |
+| :--- | ---: | :--- |
+| `attn10` (whole block) | 134 | `MemoryAllocator.cc:212 Check failed: type != ENGINE_TYPE_ENUMS::NONE_TYPE` |
+| `attn22` (whole block) | 134 | same |
+| **`Softmax` alone** `[1,128,169]` | **139** | **SIGSEGV** |
+| **`MatMul` alone**, weight as **initializer** | **134** | **`NONE_TYPE`** |
+| `MatMul` with two dynamic inputs | 134 | `NONE_TYPE` (confounded — see below) |
+| **`Transpose` alone** | **0** | **compiles** — positive control |
+
+The two-dynamic-input MatMul result is **confounded** by the known second-dynamic-input trigger, so
+it was repeated with the weight folded as an initializer. It **still** aborts `NONE_TYPE`, which
+makes it a genuine engine-assignment failure rather than the input-count artefact.
+
+Disk space was checked and ruled out (`No space` absent from every log; §77.4).
+
+### 78.2 What this means
+
+**Both attention primitives — Softmax and MatMul — are individually uncompilable by EsAAC**, while
+Transpose compiles. So YOLO26's attention cannot be placed on the NPU through the vendor compiler at
+all, at any resolution, and the §53 "C2PSA tiling" framing was describing a symptom of this.
+
+This is consistent with the op-engine catalogue (Softmax is DSP-only, no NPU softmax exists), but
+it is stronger: EsAAC cannot even *emit* a loadable for them, so "it will run on the DSP" is not
+available through this compiler either.
+
+### 78.3 Phase L status — NOT met, blocker documented, route identified
+
+The gate (YOLO26n detect **and** seg end-to-end, box mAP drop < 1.0, mask < 1.5) is **not met**.
+
+- **Blocked**: the NPU/EsAAC route for attention, with the minimal reproducers above.
+- **Not blocked, but unimplemented**: split the network around **both** attention blocks, run
+  attention on the host (or via a direct DSP kernel call bypassing EsAAC), and compile the pre/post
+  segments. `isolate_attention.py` already emits the blocks with their exact interface tensors, so
+  the split points are known. This is real implementation work — a host attention with softmax plus
+  two extra loadable boundaries per block — not a compiler flag, and it is **not done**.
+- Every measured vision accuracy number therefore remains **yolov8n**, not YOLO26.
