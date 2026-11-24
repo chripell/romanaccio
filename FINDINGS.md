@@ -4759,3 +4759,58 @@ silicon: `in_atom 4 + in_staged 1` on `chain_a4in.bin` gives **7.77e-08 PASS**.
 image — *a correct gate fed a corrupted input always fails*, and looks exactly like a hardware
 defect. Both directions need a control: positive (a known-good build must pass) **and** negative
 (a perturbed input must fail). Every probe here ran both.
+
+---
+
+## 66. Phase M partial — chained NPU head works, but scales 1/2 lose accuracy. Head stays on CPU
+
+Built the chained session (`chain NAME MODEL C H W from SRC atom A` in the manifest, two-pass
+submit, all loadables resident before any submit) and `--head-npu`, which feeds the host decoder
+from NPU branch outputs instead of computing the convs on the P550. **The mechanism works**; the
+accuracy gate does not, so nothing was re-placed.
+
+### 66.1 What works
+
+- Trunk maps are **byte-identical** between the CPU-head and chained runs.
+- An independent Python DFL+NMS decode of the NPU branch dumps reproduces `--head-npu`'s
+  detections **exactly** — the chaining and the host decode are correct.
+- Head conv cost on the array: **~2.5 ms** for all six branches (0.28–0.75 ms each).
+
+### 66.2 The residual, isolated from trunk error
+
+Scoring against **ORT fed the actual NPU trunk map** (so the trunk's own FP16 error is removed):
+
+| scale | Ci | grid | cv2 rel-L2 | cv3 rel-L2 | cv3 max_abs |
+| :--- | ---: | :--- | ---: | ---: | ---: |
+| 0 | 64 | 52×52 | **0.00065** | **0.00031** | 0.023 |
+| 1 | 128 | 26×26 | 0.08091 | **0.12424** | **39.17** |
+| 2 | 256 | 13×13 | 0.04323 | 0.03455 | 6.32 |
+
+Scale 0 is exact. Scales 1 and 2 are not, and an atom sweep {4,8,16,32,64} makes them **worse**
+(atom-4 is best at both), so **this is not input staging** — it is a different, still-unexplained
+numerical degradation that appears with larger input-channel counts.
+
+Consequence on detections (same image, same trunk maps): CPU head gives
+`tv .909, chair .803, chair .687, person .634, vase .451, clock .311`; the NPU head gives
+`chair .516, person .459, vase .451, clock .311, chair .267` — the TV is lost entirely.
+
+### 66.3 The Phase I gate was met but is too loose for placement
+
+§65 reported all six branches PASS at cosine-distance ≤ 0.01. That is true — and **insufficient**.
+cv3_1 sits at distance 0.0066 (PASS) while carrying **12.4% relative L2 error and 39.2 max absolute
+error on logits whose range is [-28.6, 0.55]**. A 39-unit logit error moves a score from ~0.63 to
+~0.0. Cosine over a whole tensor is dominated by its large entries and hides exactly the errors
+that matter after a sigmoid or a DFL softmax.
+
+**Rule going forward**: for anything feeding a nonlinearity, gate on **max_abs and relative L2
+against a reference computed on the same input**, not on whole-tensor cosine alone. The
+`--head-from-golden` trick is not enough either — it removes trunk error but does not reveal
+per-element logit error.
+
+### 66.4 Status
+
+- **Head remains on the CPU.** The shipped detect/segment path is unchanged and still passes its
+  suites. `--head-npu` exists, is verified mechanically, and is **not** enabled by default.
+- Phase M's accuracy gate is **NOT met**. Next probe: why Ci=128/256 branch convs degrade when
+  Ci=64 does not, with staging already ruled out.
+- Telemetry, DSP mask matmul and the HW-01 sweep for new geometries are untouched.

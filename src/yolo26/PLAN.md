@@ -710,10 +710,20 @@ The plan's DSP mask matmul was never built; proto and masks run on the P550, so 
 **no proto readback to attribute** and no per-stage timing. Depends on **Phase I — now SOLVED (§65)**,
 so this is unblocked.
 
-- [ ] **Re-place the head and/or proto on the NPU.** §65 removed the reason they were on the CPU:
-      all six head branches and `proto_a` verify against golden. The NPU head measured ~1.72 ms vs
-      414 ms on the CPU. **This reverses a user decision, so confirm before changing the shipped
-      path**; keep the CPU implementation as the reference oracle either way.
+**Status 2026-11-24: PARTIAL — mechanism built and verified, accuracy gate NOT met (§66). The head
+stays on the CPU; nothing was re-placed.**
+
+- [x] **Chained session**: `chain NAME MODEL C H W from SRC atom A`, two-pass submit, all loadables
+      resident before any submit; `--head-npu` feeds the host decoder from NPU branch outputs.
+      Verified mechanically: an independent Python DFL+NMS decode of the dumps reproduces the C++
+      result exactly, and trunk maps are byte-identical across runs. Head convs cost **~2.5 ms**.
+- [ ] **Re-place the head — BLOCKED on a new residual.** Against ORT fed the *same* NPU trunk map,
+      scale 0 (Ci=64) is exact (rel-L2 6.5e-04) but scale 1 (Ci=128) is **12.4%** with **39.2**
+      max logit error, and scale 2 (Ci=256) 3.5%. An atom sweep {4,8,16,32,64} makes it worse, so
+      staging is ruled out. The TV detection is lost entirely. Diagnose the Ci-dependence first.
+- [ ] **Tighten the placement gate**: whole-tensor cosine ≤0.01 passed a tensor with 12% rel-L2 and
+      39-unit logit error (§66.3). Anything feeding a sigmoid/softmax must be gated on **max_abs
+      and rel-L2 against a reference on the same input**.
 - [ ] Use `in_staged 1` (or feed NCHW) for every isolate; 1×1 graphs need atom-16, 3×3 need atom-4.
 
 - [ ] Emit per-stage telemetry from `vision_session`: `n_submits`, `ms_npu`, `ms_dsp`, `ms_readback`,

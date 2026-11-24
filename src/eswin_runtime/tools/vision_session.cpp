@@ -58,6 +58,11 @@ constexpr size_t kEntrySize = 2u * 1024u * 1024u;
 struct OutSpec {
     std::string name, path;
     int C = 0, H = 0, W = 0;
+    // Chained stage: this loadable's input is a previous output, not the file. `from` names that
+    // output; `atom` is the channel-atom width its first conv needs (3x3 -> 4, 1x1 -> 16, §65).
+    // Trunk outputs are NCHW, so they must be staged before being fed back into the array.
+    std::string from;
+    int atom = 0;
     size_t bytes() const { return static_cast<size_t>(C) * H * W * 2; }
 };
 
@@ -93,6 +98,16 @@ Manifest read_manifest(const std::string &path) {
             OutSpec o;
             ss >> o.name >> o.path >> o.C >> o.H >> o.W;
             m.outs.push_back(o);
+        } else if (key == "chain") {
+            // chain NAME MODEL C H W from SRC atom A
+            OutSpec o;
+            std::string kw;
+            ss >> o.name >> o.path >> o.C >> o.H >> o.W >> kw >> o.from >> kw >> o.atom;
+            if (kw != "atom" || o.from.empty() || o.atom <= 0) {
+                std::printf("FAIL: chain needs 'from SRC atom A', got '%s'\n", line.c_str());
+                std::exit(1);
+            }
+            m.outs.push_back(o);
         } else {
             std::printf("FAIL: unknown manifest key '%s'\n", key.c_str());
             std::exit(1);
@@ -101,6 +116,26 @@ Manifest read_manifest(const std::string &path) {
     if (m.input_path.empty() || m.outs.empty()) {
         std::printf("FAIL: manifest needs an input and at least one out\n");
         std::exit(1);
+    }
+    for (const auto &o : m.outs) {
+        if (o.from.empty()) continue;
+        const OutSpec *src = nullptr;
+        for (const auto &p : m.outs) if (p.name == o.from) src = &p;
+        if (!src) {
+            std::printf("FAIL: chain %s references unknown source '%s'\n",
+                        o.name.c_str(), o.from.c_str());
+            std::exit(1);
+        }
+        if (!src->from.empty()) {
+            std::printf("FAIL: chain %s sources another chain (%s); only one chained stage is "
+                        "supported\n", o.name.c_str(), o.from.c_str());
+            std::exit(1);
+        }
+        if (src->C % o.atom) {
+            std::printf("FAIL: chain %s atom %d does not divide source C=%d\n",
+                        o.name.c_str(), o.atom, src->C);
+            std::exit(1);
+        }
     }
     return m;
 }
@@ -186,6 +221,7 @@ int main(int argc, char **argv) {
     int img_size = 416;
     float conf = 0.25f, iou = 0.45f;
     int seg_masks = 0, cls_sigmoid = 1;
+    bool head_npu = false;
     float mask_thresh = 0.5f;
     std::string proto_golden, head_from_golden;
     for (int i = 2; i < argc; ++i) {
@@ -199,6 +235,7 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--img") && i + 1 < argc) img_size = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--conf") && i + 1 < argc) conf = std::atof(argv[++i]);
         else if (!std::strcmp(argv[i], "--iou") && i + 1 < argc) iou = std::atof(argv[++i]);
+        else if (!std::strcmp(argv[i], "--head-npu")) head_npu = true;
         else if (!std::strcmp(argv[i], "--seg") && i + 1 < argc) seg_masks = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--cls-sigmoid") && i + 1 < argc) cls_sigmoid = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--mask-thresh") && i + 1 < argc) mask_thresh = std::atof(argv[++i]);
@@ -248,12 +285,33 @@ int main(int argc, char **argv) {
     // Load and prepare EVERY loadable before submitting any. Submitting-then-unloading in a loop
     // makes only the first loadable produce output (the rest read back all-zero), independent of
     // order — measured 2026-11-24. Keeping them all resident across the submits avoids it.
-    struct Live { const OutSpec *spec; uint64_t fd; void *va; uint32_t mid; DevBuf od; };
+    struct Live { const OutSpec *spec; uint64_t fd; void *va; uint32_t mid; DevBuf od;
+                  uint64_t ifd = 0; void *iva = nullptr; size_t ibytes = 0; };
     std::vector<Live> live;
     int failures = 0;
     for (const auto &o : m.outs) {
         Live L{};
         L.spec = &o;
+        if (!o.from.empty()) {
+            // Chained loadables get their own input surface, filled from the source output after
+            // the first pass. Allocated and prepared here so ALL loadables are resident before any
+            // submit (§56.1).
+            const OutSpec *src = nullptr;
+            for (const auto &p : m.outs) if (p.name == o.from) src = &p;
+            L.ibytes = src->bytes();
+            const size_t asz = (L.ibytes + 4095) & ~4095ull;
+            if (drv.mem_alloc(&L.ifd, asz, CacheMode::Cached,
+                              die == 0 ? "mmz_nid_0_part_0" : "mmz_nid_1_part_0") != 0) {
+                std::printf("FAIL: mem_alloc chain input %s\n", o.name.c_str()); ++failures; continue;
+            }
+            L.iva = drv.mem_mmap(L.ifd, asz, CacheMode::Cached);
+            if (!L.iva) {
+                std::printf("FAIL: mem_mmap chain input %s\n", o.name.c_str());
+                ++failures; drv.mem_free(L.ifd); continue;
+            }
+            std::memset(L.iva, 0, asz);
+            drv.mem_flush_cache(L.ifd);
+        }
         if (drv.mem_alloc(&L.fd, kEntrySize, CacheMode::Cached,
                           die == 0 ? "mmz_nid_0_part_0" : "mmz_nid_1_part_0") != 0) {
             std::printf("FAIL: mem_alloc %s\n", o.name.c_str()); ++failures; continue;
@@ -268,7 +326,8 @@ int main(int argc, char **argv) {
                         EswinDriver::decode_error(rc).c_str());
             ++failures; drv.mem_free(L.fd); continue;
         }
-        DevBuf id{in_fd, 0, in_bytes, 0};
+        DevBuf id = o.from.empty() ? DevBuf{in_fd, 0, in_bytes, 0}
+                                   : DevBuf{L.ifd, 0, L.ibytes, 0};
         L.od = DevBuf{L.fd, 0, o.bytes(), 0};
         if (drv.prepare_dev_buf(&id) != 0 || drv.prepare_dev_buf(&L.od) != 0) {
             std::printf("FAIL: prepare %s\n", o.name.c_str());
@@ -277,9 +336,27 @@ int main(int argc, char **argv) {
         live.push_back(L);
     }
 
+    // Two passes: file-fed loadables first, then the chained ones fed from those outputs.
+    for (int pass = 0; pass < 2; ++pass) {
     for (const auto &L : live) {
         const OutSpec &o = *L.spec;
-        DevBuf id{in_fd, 0, in_bytes, 0};
+        if (o.from.empty() != (pass == 0)) continue;
+        if (pass == 1) {
+            const Live *src = nullptr;
+            for (const auto &S : live) if (S.spec->name == o.from) src = &S;
+            if (!src) { std::printf("FAIL: chain %s source missing\n", o.name.c_str());
+                        ++failures; continue; }
+            const uint16_t *sp = static_cast<const uint16_t *>(src->va);
+            const size_t n = src->spec->bytes() / 2;
+            std::vector<uint16_t> v(sp, sp + n);
+            v = to_atoms(v, src->spec->C, src->spec->H, src->spec->W, o.atom);
+            std::memcpy(L.iva, v.data(), L.ibytes);
+            drv.mem_flush_cache(L.ifd);   // write-back before submit (HW-02)
+            std::memset(L.va, 0, kEntrySize);
+            drv.mem_flush_cache(L.fd);    // re-prime the output every submit (§57.1)
+        }
+        DevBuf id = o.from.empty() ? DevBuf{in_fd, 0, in_bytes, 0}
+                                   : DevBuf{L.ifd, 0, L.ibytes, 0};
         NpuTask t;
         std::memset(&t, 0, sizeof(t));
         t.taskId = 1; t.modelId = L.mid;
@@ -347,6 +424,7 @@ int main(int argc, char **argv) {
                         o.bytes());
         }
     }
+    }   // end two-pass submit
     // Optional host Detect head: run it on the maps we just produced and emit detections.
     if (!head_dir.empty()) {
         eswin::vision::HeadWeights hw;
@@ -364,15 +442,46 @@ int main(int argc, char **argv) {
             // Whether the export already sigmoid'd the class scores differs per graph; applying
             // it twice squashes scores toward 0.5 and destroys ranking.
             hc.cls_sigmoid = cls_sigmoid != 0;
+            // Trunk maps are the file-fed outputs, in manifest order; chained ones are not maps.
             std::vector<float> maps[3];
             int idx = 0;
             for (const auto &L : live) {
-                if (idx >= 3) break;
+                if (!L.spec->from.empty() || idx >= 3) continue;
                 const uint16_t *pp = static_cast<const uint16_t *>(L.va);
                 const size_t nn = L.spec->bytes() / 2;
                 maps[idx].resize(nn);
                 for (size_t k = 0; k < nn; ++k) maps[idx][k] = h2f(pp[k]);
                 ++idx;
+            }
+            // --head-npu: take the branch conv outputs from the chained loadables instead of
+            // computing them on the P550. Names are cv2_i / cv3_i / cv4_i for scale i.
+            eswin::vision::BranchInputs bi;
+            std::vector<float> bstore[3][3];
+            bool head_on_npu = false;
+            if (head_npu) {
+                head_on_npu = true;
+                const char *pfx[3] = {"cv2", "cv3", "cv4"};
+                for (int i = 0; i < 3 && head_on_npu; ++i) {
+                    for (int b = 0; b < 3; ++b) {
+                        if (b == 2 && seg_masks <= 0) continue;
+                        char nm[32];
+                        std::snprintf(nm, sizeof(nm), "%s_%d", pfx[b], i);
+                        const Live *src = nullptr;
+                        for (const auto &S : live) if (S.spec->name == nm) src = &S;
+                        if (!src) {
+                            std::printf("FAIL: --head-npu needs a chained output named %s\n", nm);
+                            ++failures; head_on_npu = false; break;
+                        }
+                        const uint16_t *pp = static_cast<const uint16_t *>(src->va);
+                        const size_t nn = src->spec->bytes() / 2;
+                        bstore[i][b].resize(nn);
+                        for (size_t k = 0; k < nn; ++k) bstore[i][b][k] = h2f(pp[k]);
+                        const float *p = bstore[i][b].data();
+                        if (b == 0) bi.box[i] = p; else if (b == 1) bi.cls[i] = p;
+                        else bi.msk[i] = p;
+                    }
+                }
+                if (head_on_npu) std::printf("  head convs taken from NPU chained loadables\n");
             }
             // Feed the head/proto from golden maps instead of the NPU's, to separate host-side
             // correctness from trunk FP16 error. Without this the two are confounded.
@@ -398,7 +507,8 @@ int main(int argc, char **argv) {
                 std::vector<float> coeff;
                 auto raw = eswin::vision::detect_head_raw(hw, hc, maps[0].data(),
                                                           maps[1].data(), maps[2].data(), &herr,
-                                                          seg_masks > 0 ? &coeff : nullptr);
+                                                          seg_masks > 0 ? &coeff : nullptr,
+                                                          head_on_npu ? &bi : nullptr);
                 if (raw.empty()) {
                     std::printf("FAIL: head: %s\n", herr.c_str());
                     ++failures;

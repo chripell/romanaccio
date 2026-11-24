@@ -81,6 +81,16 @@ std::vector<Detection> detect_head(const HeadWeights &w, const HeadConfig &cfg,
 // calling detect_head() after detect_head_raw() recomputes the whole head.
 std::vector<Detection> nms_from_raw(const std::vector<float> &raw, const HeadConfig &cfg);
 
+// Precomputed head-branch conv outputs, one per scale, plain NCHW float32. When supplied, the
+// host skips the convs entirely and only does DFL decode + sigmoid + NMS — the cheap part. This is
+// what lets the branch convs run on the NPU (FINDINGS §65 removed the reason they could not).
+//   box[i]: [4*reg_max, S/stride, S/stride]   cls[i]: [num_classes, ...]   msk[i]: [num_masks, ...]
+struct BranchInputs {
+    const float *box[3] = {nullptr, nullptr, nullptr};
+    const float *cls[3] = {nullptr, nullptr, nullptr};
+    const float *msk[3] = {nullptr, nullptr, nullptr};
+};
+
 // Raw [1, 4+num_classes, anchors] output, for numeric comparison against the ONNX head.
 // Layout matches the ONNX graph: boxes first (x,y,w,h in pixels), then class scores.
 // When cfg.num_masks > 0 and coeff != nullptr, also fills [num_masks, anchors] mask coefficients
@@ -88,7 +98,8 @@ std::vector<Detection> nms_from_raw(const std::vector<float> &raw, const HeadCon
 std::vector<float> detect_head_raw(const HeadWeights &w, const HeadConfig &cfg,
                                    const float *p3, const float *p4, const float *p5,
                                    std::string *err = nullptr,
-                                   std::vector<float> *coeff = nullptr);
+                                   std::vector<float> *coeff = nullptr,
+                                   const BranchInputs *npu = nullptr);
 
 // Seg proto branch on the CPU: cv1 3x3+SiLU -> upsample -> cv2 3x3+SiLU -> cv3 1x1+SiLU.
 // The learned ConvTranspose(k2,s2,p0) is executed as the exact equivalent 1x1 conv to 4*Cout

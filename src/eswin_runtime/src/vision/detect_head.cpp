@@ -112,7 +112,8 @@ const HeadTensor *HeadWeights::get(const std::string &key) const {
 
 std::vector<float> detect_head_raw(const HeadWeights &w, const HeadConfig &cfg,
                                    const float *p3, const float *p4, const float *p5,
-                                   std::string *err, std::vector<float> *coeff) {
+                                   std::string *err, std::vector<float> *coeff,
+                                   const BranchInputs *npu) {
     const int S = cfg.img;
     const int strides[3] = {8, 16, 32};
     const float *maps[3] = {p3, p4, p5};
@@ -131,8 +132,9 @@ std::vector<float> detect_head_raw(const HeadWeights &w, const HeadConfig &cfg,
         const int s = S / strides[i], stride = strides[i];
         char key[160];
         std::vector<float> b1, b2, box, c1, c2, cls;
+        const bool use_npu = npu && npu->box[i] && npu->cls[i];
         // cv2: 3x3+SiLU, 3x3+SiLU, 1x1  -> 4*reg_max channels
-        for (int stage = 0; stage < 3; ++stage) {
+        for (int stage = 0; !use_npu && stage < 3; ++stage) {
             std::snprintf(key, sizeof(key), "/model.22/cv2.%d/cv2.%d.%d/%s|w", i, i, stage,
                           stage < 2 ? "conv/Conv" : "Conv");
             const HeadTensor *wt = w.get(key);
@@ -145,7 +147,7 @@ std::vector<float> detect_head_raw(const HeadWeights &w, const HeadConfig &cfg,
             conv(src, ci, s, s, *wt, bt, stage < 2, stage == 0 ? b1 : (stage == 1 ? b2 : box));
         }
         // cv3: same shape pattern -> nc channels
-        for (int stage = 0; stage < 3; ++stage) {
+        for (int stage = 0; !use_npu && stage < 3; ++stage) {
             std::snprintf(key, sizeof(key), "/model.22/cv3.%d/cv3.%d.%d/%s|w", i, i, stage,
                           stage < 2 ? "conv/Conv" : "Conv");
             const HeadTensor *wt = w.get(key);
@@ -160,7 +162,7 @@ std::vector<float> detect_head_raw(const HeadWeights &w, const HeadConfig &cfg,
 
         // cv4: mask coefficients. Identical 3-conv shape to cv3, so the same loop with nc -> nm.
         std::vector<float> m1, m2, msk;
-        if (nm > 0) {
+        if (nm > 0 && !use_npu) {
             for (int stage = 0; stage < 3; ++stage) {
                 std::snprintf(key, sizeof(key), "/model.22/cv4.%d/cv4.%d.%d/%s|w", i, i, stage,
                               stage < 2 ? "conv/Conv" : "Conv");
@@ -175,13 +177,17 @@ std::vector<float> detect_head_raw(const HeadWeights &w, const HeadConfig &cfg,
             }
         }
 
+        const float *boxp = use_npu ? npu->box[i] : box.data();
+        const float *clsp = use_npu ? npu->cls[i] : cls.data();
+        const float *mskp = use_npu ? npu->msk[i] : msk.data();
+        if (nm > 0 && !mskp) { fail(err, "mask coefficients requested but not supplied"); return {}; }
         const size_t A = static_cast<size_t>(s) * s;
         for (size_t a = 0; a < A; ++a) {
             const int gy = static_cast<int>(a) / s, gx = static_cast<int>(a) % s;
             // DFL: softmax over reg_max bins, then expectation with arange(reg_max)
             float dist[4];
             for (int e = 0; e < 4; ++e) {
-                const float *src = box.data() + static_cast<size_t>(e) * rm * A + a;
+                const float *src = boxp + static_cast<size_t>(e) * rm * A + a;
                 float mx = -INFINITY;
                 for (int r = 0; r < rm; ++r) mx = std::max(mx, src[static_cast<size_t>(r) * A]);
                 float sum = 0, acc = 0;
@@ -201,12 +207,12 @@ std::vector<float> detect_head_raw(const HeadWeights &w, const HeadConfig &cfg,
             out[2 * total + o] = x2 - x1;
             out[3 * total + o] = y2 - y1;
             for (int c = 0; c < nc; ++c) {
-                float v = cls[static_cast<size_t>(c) * A + a];
+                float v = clsp[static_cast<size_t>(c) * A + a];
                 if (cfg.cls_sigmoid) v = 1.0f / (1.0f + std::exp(-v));
                 out[static_cast<size_t>(4 + c) * total + o] = v;
             }
             for (int k = 0; k < nm; ++k)
-                (*coeff)[static_cast<size_t>(k) * total + o] = msk[static_cast<size_t>(k) * A + a];
+                (*coeff)[static_cast<size_t>(k) * total + o] = mskp[static_cast<size_t>(k) * A + a];
         }
         anchor_base += A;
     }
