@@ -27,7 +27,10 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+# maskgeom.py lives one level up in the repo, but the GPU box runs these scripts from a flat
+# working dir; accept either layout rather than assuming one.
+for _p in (Path(__file__).resolve().parent, Path(__file__).resolve().parent.parent):
+    sys.path.insert(0, str(_p))
 from maskgeom import decode_rle, to_original   # noqa: E402  (shared with the board server)
 
 
