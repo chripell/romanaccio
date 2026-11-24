@@ -3441,3 +3441,36 @@ searched family.
 `model.16` and compare it against a golden for that conv alone. If it diverges in isolation, the
 fault is stride-2 conv lowering, not accumulation through the neck — and it is reproducible in a
 12-node graph instead of a 167-node one.
+
+### 55.6 Isolation: stride is NOT the discriminator — a lone 64-channel-input conv fails too
+
+Added `bakeoff/extract_conv.py` (with `--override-stride`) to lift one node into a standalone graph.
+`model.16` isolated: in `[1,64,52,52]`, out `[1,64,26,26]`, k3x3 s2 p1. EsAAC exit 0.
+
+**Control that makes this trustworthy**: `ORT(conv16, golden P3)` reproduces the tapped golden's
+`model.16` **exactly** — cosine 1.0000000000, max_abs 0.000000. So the isolated graph and its golden
+are consistent; any mismatch is the NPU side, not a mis-paired reference.
+
+| Case | input layout | best cosine vs its own golden |
+| :--- | :--- | ---: |
+| full trunk → P3 (`model.15`) | 3-ch image, NCHW | **0.99821** (atom16 out) |
+| isolated `model.16`, **stride 2** | 64-ch NCHW | 0.15788 raw / 0.19885 best-layout |
+| isolated `model.16`, stride 2 | 64-ch atom16 | 0.22324 best-layout |
+| isolated `model.16`, **stride 1** | 64-ch NCHW | 0.16682 raw / 0.06684 atom16 |
+| isolated stride 1 | atom8 | 0.28194 raw |
+| isolated stride 1 | atom32 | 0.20897 raw |
+| isolated stride 1 | atom64 / NHWC | 0.22019 raw |
+
+**Stride is not the discriminator** — the stride-1 rewrite of the same conv fails just as badly, with
+its own freshly generated golden. And no input layout among {NCHW, atom8, atom16, atom32, atom64,
+NHWC} fixes it. Sorted-value cosines stay high throughout (0.986–0.993), so the value *distribution*
+is right while the arrangement or the arithmetic is not.
+
+**What actually distinguishes working from failing**: the working case feeds a **3-channel image**
+into a 167-node trunk; every failing case feeds a **64-channel feature map** into a **1-node** graph.
+So the suspicion moves off stride and onto either (a) the multi-channel input convention for a
+standalone loadable, or (b) the single-op compile path (note EsAAC has a `--gen-single-conv` flag we
+did not use). The same conv *inside* the trunk contributes to a P3 that matches at 0.998.
+
+**Not concluded**: this is not yet a proven compiler bug. Next: try `--gen-single-conv`, and build a
+2-node graph (conv + SiLU) to see whether the failure needs the graph to be literally single-op.
