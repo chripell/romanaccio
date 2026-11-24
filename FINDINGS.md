@@ -3980,3 +3980,35 @@ feature maps, not simulated ones.
 **Still open in Phase C**: the head currently runs under onnxruntime on the host, not on the board's
 P550. Porting it to dependency-free C++ (DFL softmax + integral, anchor decode, NMS) and adding
 box-level output is the remaining work, plus the `es_model_*` C ABI wiring.
+
+### 56.4 Host Detect head in dependency-free C++ — verified on the board's P550
+
+`src/eswin_runtime/src/vision/detect_head.{hpp,cpp}` implements the head EsAAC cannot compile:
+per-scale `cv2`/`cv3` (3×3+SiLU, 3×3+SiLU, 1×1), DFL (softmax over 16 bins then expectation with
+`arange(16)`), anchor decode with strides 8/16/32, class sigmoid, and class-wise greedy NMS. No ONNX
+runtime on the board. Weights come from `bakeoff/export_head_weights.py` (flat float32 blob + text
+manifest, 37 tensors / 3.59 MB).
+
+`tools/vision_head_check.cpp` validates it against the ONNX head on **real NPU feature maps**:
+
+| section | cosine | distance | max_abs |
+| :--- | ---: | ---: | ---: |
+| box (4 channels) | 1.0000000000 | **1.71e-14** | 0.0002 |
+| cls (80 channels) | 1.0000000000 | **7.59e-12** | 0.0000 |
+
+**Scored per section on purpose.** A single cosine over `[1,84,3549]` is dominated by the box
+channels (values up to 412) over class scores (0–1), so a wrong class branch could hide inside an
+overall 1.0. The gate now requires *both* sections ≤0.01.
+
+Runs on `roma` (RISC-V build) and produces 6 detections after NMS on COCO `000000000139`:
+cls 62 @0.9088, cls 56 @0.8027 and @0.6868, cls 0 @0.6335, cls 75 @0.4511, cls 74 @0.3108 — plausible
+for that image (tv / chairs / person / vase / clock).
+
+**Class sigmoid is applied in the C++ head, and that is correct**: the ONNX head's *output* is already
+sigmoid'd, and the C++ conv produces the pre-sigmoid logit, so applying sigmoid once matches to
+7.6e-12. Confirmed numerically rather than assumed.
+
+**Timing, honest**: 6.13 s initially, **3.02 s** after removing a double compute (`detect_head` was
+re-running the whole raw pass; added `nms_from_raw` so the raw result is reused). 3 s is a naive
+scalar `O(Co·Ci·H·W·k²)` loop — correctness first; vectorising/threading it is Phase E work, not a
+claim of real-time performance.
