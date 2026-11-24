@@ -3843,3 +3843,42 @@ results (0.47–0.69). Both point at MaxPool/PDP; neither alone is a closed proo
 **Next**: run the trunk with only the *downstream* taps (no MaxPool outputs exposed) and compare the
 SPPF `Concat` output against golden. That tests whether the corruption is present when MaxPool is
 left fused, without the tapping confound.
+
+### 55.17 Downstream-only taps reverse the MaxPool verdict; every isolated component now passes
+
+Re-ran the trunk exposing **only downstream** SPPF tensors, leaving MaxPool fused (no tapping
+confound). Golden from the same 5-output graph, EsAAC exit 0:
+
+| tap | best cosine | verdict |
+| :--- | ---: | :--- |
+| `/model.9/Concat_output_0` (SPPF concat, 512ch, includes all 3 MaxPools) | **0.99901398** | **PASS** |
+| `/model.9/cv2/act/Mul_output_0` (conv immediately after that concat) | **−0.08635459** | **FAIL** |
+| P3 / P4 / P5 | 0.92918 / 0.54788 / 0.26135 | FAIL |
+
+**So §55.16's all-zero MaxPool buffers were a tapping artifact**, as flagged there: with MaxPool left
+fused the SPPF concat is correct to 0.999. MaxPool is *not* proven broken inside the trunk.
+
+Then tested every component of that boundary in isolation, all with atom-4 input and NCHW output,
+goldens from the identical graph:
+
+| isolated probe | cosine | verdict |
+| :--- | ---: | :--- |
+| conv Ci=128 → 256 @13×13 | 0.99999992 | **PASS** |
+| conv Ci=256 → 256 @13×13 | 0.99999992 | **PASS** |
+| **conv Ci=512 → 256 @13×13** (exactly `model.9/cv2` geometry) | **0.99999992** | **PASS** |
+| conv Ci=512 → 64 @52×52 | 0.99999993 | **PASS** |
+| **2-way** concat → conv | 0.99999978 | **PASS** |
+| **3-way** concat → conv | 0.99999982 | **PASS** |
+| **4-way** concat → conv (SPPF arity) | 0.99999980 | **PASS** |
+
+**Every piece is correct alone; the trunk's hand-off between them is not.** Large input channel
+count is ruled out (512 passes), concat arity is ruled out (4-way passes), depth is ruled out
+(§55.14), and the input convention is solved (§55.13).
+
+Note the concat's 0.99901 is *materially worse* than the isolated concats' 0.9999998 — a real,
+small discrepancy in the trunk's assembled tensor, which the following conv then turns into
+−0.086. That gap, not the op itself, is the thing to chase.
+
+**Next**: tap the trunk's SPPF concat **and** its four operands together in one build, so the
+concat's inputs and output are measured in the same compilation. That shows which operand quarter
+carries the 0.999-vs-0.9999998 discrepancy without crossing builds.
