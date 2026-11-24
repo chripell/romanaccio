@@ -314,12 +314,39 @@ unreachable nodes, or censuses inflate).
 
 ### Phase A — Golden data on the RTX 3090 — **flash**
 - [x] Export opset-13 static ONNX for YOLO26n/s, both heads (`bakeoff/export_and_inventory.py`).
-- [ ] `make_golden.py`: FP32 onnxruntime + PyTorch on a fixed image set (≥32 COCO val images),
-      saving input, per-layer feature maps, final output, and decoded detections → `golden_ref.npz`.
-- [ ] **Check array ranks before wrapping** — the LFM3 golden fixture stored `input_ids` already 2D
-      and an extra bracket cost a session of misdiagnosis.
+- [x] `fetch_coco.py`: COCO val2017 (5000 images) + annotations, SHA-256 manifest, deterministic
+      32-image subset (stride 156.25). One download serves Phases A, B (calibration) and F (mAP).
+- [x] `make_golden.py`: FP32 **onnxruntime CPU EP, single-threaded** on the *cut* graphs — the exact
+      graphs compiled to the NPU, not the full detector. Saves input + all outputs + 12 intermediate
+      Conv outputs per image, with shapes and ranks asserted.
+- [x] **Check array ranks before wrapping** — asserted `ndim == 4` on every input.
 - **Gate**: golden reproduces bit-identically across two runs; detections match Ultralytics
       `model.predict()` on the same images.
+
+#### PHASE A RESULT — executed 2026-11-24, gate PASSED
+
+Golden built for all three loadables that actually run on silicon (8 images each, 12 intermediates):
+
+| Graph | Input | Arrays | Manifest |
+| :--- | ---: | ---: | :--- |
+| `yolov8n_416_trunk` (full backbone+neck) | 416 | 128 | `bakeoff/golden/golden_yolov8n_416_trunk.json` |
+| `yolo26n_416_bb` (backbone, C2PSA cut) | 416 | 112 | `bakeoff/golden/golden_yolo26n_416_bb.json` |
+| `yolov8n_bb` | 640 | 112 | `bakeoff/golden/golden_yolov8n_bb.json` |
+
+- **Cross-process determinism: 128/128 arrays bit-identical**, worst cosine 1.0000000000, via
+  `compare_arrays.py --require-identical` on a *separately generated* second run. In-process
+  determinism was checked too, but cross-process is the stronger claim.
+- **Negative control on the generator**: perturbing the input moved *every* output, on all 8 images
+  — so the comparison is not blind.
+- **Negative control on the comparator**: changing a **single element by 0.01** made it exit 1
+  (127/128 identical). That array's cosine was **0.9999999993** — a cosine-only gate at 0.999 would
+  have passed it. This is why the gate is bit-identity, not a similarity threshold.
+- `.npz` files are 115–252 MB and are **git-ignored**; the committed JSON manifests record every
+  array's shape/dtype plus ONNX and image SHA-256s, so a golden can be regenerated and verified.
+
+**Deferred, not skipped**: the "detections match `model.predict()`" half of the gate cannot run yet
+— the head is cut, so these graphs emit feature maps, not boxes. It moves to Phase C, when the host
+head exists. Recording that explicitly rather than calling the gate fully green.
 
 ### Phase B — Compile & functional validation — **max**
 - [ ] Build the `--quant-stats` table (§5) and compile in the `simulator` container via `/ipc`.

@@ -6,6 +6,7 @@
 *.pt
 *.pth
 *.gguf
+*.npz
 *.ofmap_order.txt
 
 # C/C++ build artifacts and compiled binaries

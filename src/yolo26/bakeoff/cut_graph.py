@@ -123,10 +123,19 @@ def main() -> int:
     pruned = len(m.graph.node) - len(live)
     del m.graph.node[:]
     m.graph.node.extend(live)
+
+    # Drop initializers no surviving node consumes. The removed head's weights otherwise linger,
+    # bloating the file and making onnxruntime emit "removing unused initializer" warnings.
+    used = {i for n in live for i in n.input}
+    kept_inits = [t for t in m.graph.initializer if t.name in used]
+    dropped_inits = len(m.graph.initializer) - len(kept_inits)
+    del m.graph.initializer[:]
+    m.graph.initializer.extend(kept_inits)
     onnx.save(m, str(args.out))
 
     rec = {"src": str(args.src), "out": str(args.out), "cut_before": args.cut_before,
            "nodes_kept": len(live), "nodes_removed": len(drop), "nodes_pruned_unreachable": pruned,
+           "initializers_dropped": dropped_inits,
            "removed_modules": dict(Counter(module_of(n.name) for n in drop)),
            "new_outputs": [{"name": b, "shape": shapes[b][0]} for b in boundary],
            "new_output_elements": sum(int(__import__("math").prod(shapes[b][0])) for b in boundary)}
