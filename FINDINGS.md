@@ -4982,3 +4982,51 @@ partly vacuous, so it deserves a clean retry. If error is magnitude-independent,
 hitting something structural and the CPU head is the right permanent answer.
 
 Head remains on the CPU. Shipped detect/segment path untouched throughout Phases I/M.
+
+---
+
+## 71. MECHANISM: FP16 magnitude-dependent precision loss. Error vanishes at 1/16 weight scale
+
+Real `c31_s1` weights scaled by s (bias scaled too), random N(0,1) input, Conv+SiLU, **each variant
+with its own ORT golden** — so this measures NPU-vs-reference error against magnitude, not outputs
+across variants. Best of atoms {0,4,16}; atom-4 won every row.
+
+| weight scale | rel-L2 | max_abs | verdict |
+| ---: | ---: | ---: | :--- |
+| 1 (as trained) | 0.46246 | 99.50 | FAIL |
+| 0.5 | 0.28421 | 45.75 | FAIL |
+| 0.25 | 0.18172 | 18.88 | FAIL |
+| 0.125 | 0.07155 | 5.44 | FAIL |
+| **0.0625** | **0.00055** | **0.0039** | **PASS** |
+
+At 1/16 scale the conv is **exact** — the same 0.00055 / 0.0039 as random small weights (§70 `rr`).
+
+**So the mechanism is precision loss that grows with activation magnitude, not anything structural.**
+`max_abs` tracks the scale almost linearly (99.5 → 45.8 → 18.9 → 5.4) while rel-L2 *falls*, i.e. the
+error is super-linear in magnitude — consistent with FP16 accumulation, where larger partial sums
+carry larger ULPs. This is the direction §58.6 guessed and §59 retracted for lack of a valid
+measurement; it is now measured, with a positive control (§70 `RR`) and a monotone sweep.
+
+### 71.1 The fix is real but not free — SiLU blocks naive rescaling
+
+Scaling weights down and multiplying the output back up **does not preserve the function**, because
+`SiLU(w·x/16) ≠ SiLU(w·x)/16`. That is why §58.7's per-branch rescaling failed to fix the head.
+
+A correct version must rescale **between the conv and its activation**:
+`Conv(scaled weights) on NPU → host ×16 → SiLU`, i.e. split each stage into a conv-only loadable and
+a host activation, or find an NPU eltwise-multiply that can be fused after a host round-trip. Either
+way it costs a readback per stage, so the ~1.72 ms NPU head is not the whole story any more.
+
+**Not done, and not claimed**: no rescaled head has been built or measured end-to-end. The next
+experiment is to build one conv-only scaled loadable, verify it exact, then price the host
+rescale+SiLU round-trip against the 414 ms CPU head before deciding whether the NPU head is worth it.
+
+### 71.2 Phase M diagnosis closed
+
+Phases I/M produced, in order: three harness bugs fixed (§65), a chained NPU head built and verified
+mechanically (§66), and four hypotheses falsified — Ci (§67), fusion (§68), width (§69), SiLU and
+input statistics (§70) — before the magnitude mechanism was isolated (§70–§71).
+
+**The head stays on the CPU**, now for a measured reason: as trained, these weights lose ~40%
+relative L2 on the FP16 array. Whether to pursue the split-rescale design is a cost/benefit question,
+not a correctness one.

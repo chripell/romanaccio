@@ -28,6 +28,10 @@ def main() -> int:
     p.add_argument("--C", type=int, default=80)
     p.add_argument("--HW", type=int, default=26)
     p.add_argument("--out-dir", type=Path, default=Path("abl"))
+    p.add_argument("--scales", type=float, nargs="*", default=[],
+                   help="also emit REAL-weight variants scaled by these factors (random input). "
+                        "SiLU is nonlinear so each gets its OWN golden; we compare NPU-vs-ORT "
+                        "error as a function of weight magnitude, not outputs across variants.")
     a = p.parse_args()
     import onnx
     from onnx import helper, numpy_helper, TensorProto
@@ -48,8 +52,13 @@ def main() -> int:
 
     a.out_dir.mkdir(parents=True, exist_ok=True)
     so = ort.SessionOptions(); so.intra_op_num_threads = 4
-    for tag, w, b, x in [("rr", qw, qb, rand_x), ("Rr", rw, rb, rand_x),
-                         ("rR", qw, qb, real_x), ("RR", rw, rb, real_x)]:
+    variants = [("rr", qw, qb, rand_x), ("Rr", rw, rb, rand_x),
+                ("rR", qw, qb, real_x), ("RR", rw, rb, real_x)]
+    for s in a.scales:
+        # Bias scaled with the weights so the pre-activation shape is preserved, just smaller.
+        variants.append((f"m{s:g}", (rw * s).astype(np.float32),
+                         (rb * s).astype(np.float32), rand_x))
+    for tag, w, b, x in variants:
         name = f"cs{a.C}_{tag}"
         g = helper.make_graph(
             [helper.make_node("Conv", ["x", "w", "b"], ["c"], kernel_shape=[3, 3],
