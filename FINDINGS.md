@@ -3306,3 +3306,62 @@ than the simulator one.
 Phase B is **partially complete**: FP16 compiles, loads and runs; INT8 compiles but is **blocked at
 submit**; the simulator differential is **unavailable** (§54.5) and board output capture is
 **not yet working** (§54.6). **No accuracy claim is made for either precision.**
+
+---
+
+## 55. Vision Phase C — First Silicon-vs-Golden Differential; NPU Output Uses 16-Channel Atoms
+
+Measured 2026-11-24 on `roma`. New tool: `src/eswin_runtime/tools/probe_vision_infer.cpp`.
+
+### 55.1 Capturing NPU outputs ourselves
+
+Because `eswin-sim` bypasses compute (§54.5) and `es_run_model -i/-o` yielded nothing (§54.6), the
+capture path is now our own runtime. `probe_vision_infer` follows the proven
+`probe_weight_bitmatch` load/prepare/submit/read pattern, allocates outputs **entry-sized (2 MiB)**
+with the descriptor carrying the true tensor size (§45.3 determinism lesson), and **refuses to
+declare success if any output is all-zero or non-finite** — the exact trap §54.5 exposed.
+
+```
+riscv64-linux-gnu-g++ -std=c++17 -O2 -pthread -Iinclude tools/probe_vision_infer.cpp \
+  -o probe_vi -Lbuild -les_runtime -ldl -pthread
+sudo LD_LIBRARY_PATH=. ./probe_vi yolov8n_416_trunk_npu_b1.model in/input/0.bin \
+  1038336 346112,173056,86528 npu 5
+```
+
+Result: `submit ok x5`, three non-degenerate finite outputs. All three have min ≈ **−0.278**, which
+is SiLU's minimum (−0.2785) — independent evidence the graph really executed.
+
+### 55.2 The raw comparison is misleading: outputs are channel-atom tiled
+
+Comparing the dumped bytes directly against the NCHW golden gives terrible cosines
+(0.264 / 0.048 / 0.204) — which would look like a broken model. **It is a layout mismatch.**
+Diagnostic: sorting both arrays before comparing gives **0.99999476** for P3, i.e. the same value
+multiset in a different order.
+
+Searching atom widths and axis permutations found it: the NPU writes **`[C/16, H, W, 16]`**;
+transposing to `[C/16, 16, H, W]` and reshaping to NCHW recovers the tensor. This matches the
+`CvtN2E` ops visible in the compiled stream names.
+
+| Output | raw cosine | **atom=16 cosine** | SNR | max_abs |
+| :--- | ---: | ---: | ---: | ---: |
+| P3 `/model.15` (64×52×52) | 0.26366 | **0.99821452** | **24.47 dB** | 0.772 |
+| P4 `/model.18` (128×26×26) | 0.04796 | 0.62365522 | 0.98 dB | 7.101 |
+| P5 `/model.21` (256×13×13) | 0.20393 | 0.02734097 | −3.45 dB | 6.224 |
+
+Reproduce: `npz_to_bins.py compare --npz golden_... --onnx yolov8n_416_trunk.onnx --bins ... --atom 16`.
+
+### 55.3 What this does and does not establish
+
+**Established**: the capture path works, the NPU genuinely computes, the FP16 output layout is
+16-channel atoms, and **P3 matches the FP32 golden at cosine 0.9982 / 24.5 dB** — above the 0.99
+gate. So the engine and the compile are sound at least through `model.15`.
+
+**Not established**: P4 and P5 do **not** match (0.624 / 0.027). The Phase B/C accuracy gate is
+therefore **NOT met**. Two candidate explanations, neither tested yet: (a) deeper outputs use a
+different tiling because their spatial extents are smaller (26×26, 13×13) — note P5 got *worse*
+under atom=16, hinting its layout differs; (b) genuine error accumulation. The sorted-value test
+also degraded with depth (0.99999 → 0.986 → 0.963), so it is not purely a permutation for P4/P5.
+
+**Next**: run the same atom/perm search per output with their own shapes, and compare the
+intermediate Conv outputs (the golden already stores 12 of them) to find the first layer where
+numerics diverge. That localises the fault instead of guessing at the final tensors.

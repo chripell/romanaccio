@@ -69,6 +69,10 @@ def main() -> int:
     c.add_argument("--bins", required=True, help="comma-separated produced bins, in graph order")
     c.add_argument("--dtype", default="float16", choices=["float16", "float32"])
     c.add_argument("--onnx", type=Path, default=None)
+    c.add_argument("--atom", type=int, default=0,
+                   help="NVDLA channel-atom width. The NPU writes [C/atom,H,W,atom]; pass e.g. 16 "
+                        "for FP16 to transpose it back to NCHW before comparing. Measured: atom=16 "
+                        "turns P3 cosine 0.264 into 0.998 (FINDINGS §55).")
     c.add_argument("--out", type=Path, default=None)
 
     args = p.parse_args()
@@ -101,9 +105,19 @@ def main() -> int:
     rows, worst = {}, 1.0
     for b, k in zip(bins, outs):
         ref = z[k].astype(np.float64).ravel()
-        got = np.frombuffer(b.read_bytes(), dtype=dt).astype(np.float64).ravel()
+        got = np.frombuffer(b.read_bytes(), dtype=dt).astype(np.float64)
         if got.size != ref.size:
             raise SystemExit(f"{b}: {got.size} elements vs golden {ref.size}")
+        if args.atom:
+            shape = z[k].shape
+            if len(shape) != 4 or shape[0] != 1:
+                raise SystemExit(f"--atom needs a 1,C,H,W golden array, got {shape}")
+            _, C, H, Wd = shape
+            if C % args.atom:
+                raise SystemExit(f"C={C} not divisible by atom {args.atom}")
+            got = (got.reshape(C // args.atom, H, Wd, args.atom)
+                      .transpose(0, 3, 1, 2).reshape(-1))
+        got = got.ravel()
         nr, ng = np.linalg.norm(ref), np.linalg.norm(got)
         cos = float(np.dot(ref, got) / (nr * ng)) if nr > 0 and ng > 0 else 0.0
         err = ref - got
