@@ -3365,3 +3365,42 @@ also degraded with depth (0.99999 → 0.986 → 0.963), so it is not purely a pe
 **Next**: run the same atom/perm search per output with their own shapes, and compare the
 intermediate Conv outputs (the golden already stores 12 of them) to find the first layer where
 numerics diverge. That localises the fault instead of guessing at the final tensors.
+
+### 55.4 Depth localisation: divergence begins at `model.16`, and it is not row padding
+
+The golden's `--intermediates` taps the *first* N convs (all `model.0..4`), which cannot localise a
+P4/P5 fault. Added `bakeoff/expose_outputs.py` to expose chosen deep tensors instead, and rebuilt
+**golden and loadable from the same augmented graph** (`yolov8n_416_tapped`, 5 outputs).
+
+**Confound, measured and disclosed**: adding outputs changes EsAAC's fusion/tiling, so the augmented
+build is not numerically identical to the 3-output one — P4's mean moved 0.109264 → 0.037393 and its
+atom-16 cosine 0.624 → 0.802. Comparisons are only valid *within* one build.
+
+Depth profile, atom=16, same build:
+
+| Tap | Shape | cosine | SNR |
+| :--- | :--- | ---: | ---: |
+| `model.15` P3 | 64×52×52 | **0.99821** | 24.47 dB |
+| **`model.16` conv (stride-2 downsample)** | 64×26×26 | **0.05493** | −4.59 dB |
+| `model.18` P4 | 128×26×26 | 0.80177 | 4.46 dB |
+| `model.19` conv (stride-2) | 128×13×13 | 0.14320 | −4.13 dB |
+| `model.21` P5 | 256×13×13 | 0.05741 | −1.94 dB |
+
+**The first divergence is `model.16`** — the bottom-up path's first stride-2 downsample — not the
+final tensors. Everything up to `model.15` is sound.
+
+Two follow-up tests:
+- **Sorted-value test**: 0.97784 (`model.16`), 0.99286 (`model.19`), 0.93221 (`model.21`). High but
+  *not* the 0.99999 P3 showed, so these are not pure permutations — some genuine numeric difference
+  is present too. An exhaustive atom∈{8,16,32,64} × all 24 axis permutations search found **no**
+  layout above 0.48 for any of them.
+- **Row-padding hypothesis: tested and FALSIFIED.** `PROBE_DUMP_FULL=1` dumps the whole 2 MiB
+  allocation and reports the last non-zero byte. For **all five** outputs it equals the nominal
+  tensor size exactly (346112 / 173056 / 86528 / 86528 / 43264). There is no padding or stride
+  slack, so a nominal-size dump is not misaligned.
+
+**Remaining hypotheses** (untested): spatial tiling — the compile streams contain
+`SplitF_h_0_w_0` / `SplitF_h_0_w_1`, so feature maps are processed in h/w bands and the output may
+interleave them in a way no channel-atom permutation expresses; or real FP16 error growth in the
+stride-2 path. Next: search h/w-band interleavings for `model.16`, and if none fits, treat it as
+numerics and compare a single-band crop.

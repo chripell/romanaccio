@@ -202,16 +202,31 @@ int main(int argc, char **argv) {
     std::printf("submit ok x%d\n", iters);
 
     bool degenerate = false;
+    // PROBE_DUMP_FULL=1 dumps the whole allocation instead of the nominal tensor size. Used to
+    // test whether the NPU writes a padded/strided layout: if non-zero data extends past the
+    // nominal byte count, a nominal-size dump misaligns everything after the first row.
+    const bool dump_full = std::getenv("PROBE_DUMP_FULL") != nullptr;
     for (size_t i = 0; i < outs.size(); ++i) {
         char path[512];
         std::snprintf(path, sizeof(path), "%s_o%zu.bin", prefix.c_str(), i);
         FILE *o = std::fopen(path, "wb");
         if (!o) { std::printf("FAIL: cannot write %s\n", path); return 1; }
-        std::fwrite(outs[i].va, 1, out_bytes[i], o);
+        const size_t dump_bytes = dump_full ? outs[i].alloc : out_bytes[i];
+        std::fwrite(outs[i].va, 1, dump_bytes, o);
         std::fclose(o);
         Stats s = stats_fp16(outs[i].va, out_bytes[i]);
         std::printf("  out%zu -> %s  %zu B  mean=%.6f maxabs=%.4f all_zero=%d finite=%d\n",
-                    i, path, out_bytes[i], s.mean, s.maxabs, (int)s.all_zero, (int)s.finite);
+                    i, path, dump_bytes, s.mean, s.maxabs, (int)s.all_zero, (int)s.finite);
+        if (dump_full) {
+            // Last non-zero halfword in the allocation, to reveal the true write extent.
+            const uint16_t *v = static_cast<const uint16_t *>(outs[i].va);
+            size_t last = 0, nz = 0;
+            for (size_t k = 0; k < outs[i].alloc / 2; ++k) {
+                if (v[k] != 0) { last = k; ++nz; }
+            }
+            std::printf("      full-alloc: nonzero=%zu last_nonzero_byte=%zu (nominal %zu)\n",
+                        nz, last * 2 + 2, out_bytes[i]);
+        }
         if (s.all_zero || !s.finite) degenerate = true;
     }
 
