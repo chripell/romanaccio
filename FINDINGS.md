@@ -4274,3 +4274,36 @@ those was tested and cleared individually.
   step, not a claim.
 - Any future vision graph with activations above roughly the trunk's range should be checked for
   this before trusting it, regardless of how clean the compile looks.
+
+### 58.7 Per-branch rescaling implemented — and it does NOT fix the head. §58.6's suggestion retracted.
+
+Implemented the deployable form (`bakeoff/rescale_branch.py`): scale only the **final** conv's weight
+and bias by `s`, then multiply the branch output by `1/s` on the host. Only the final conv qualifies —
+it has no activation after it, so the compensation is exact. Scaling an earlier conv is **not**
+compensable because `SiLU(s·x) ≠ s·SiLU(x)`; the script refuses if the final conv does not feed a
+graph output.
+
+Applied to `cv2.0` with `s = 0.1` (output range 21.56 → 2.157), compiled clean, ran on Die 0:
+
+| comparison | cosine | distance |
+| :--- | ---: | ---: |
+| NPU vs the **scaled graph's own** golden | 1.0000000000 | **1.11e-16 — PASS** |
+| NPU × 10 vs the **original** golden | 0.8030824765 | **1.97e-01 — FAIL** |
+
+**So the NPU computes the rescaled graph correctly, but the original function is still wrong.** The
+error is introduced *upstream* of the final conv and a downstream scale cannot undo it.
+
+**This retracts §58.6's "rescaling is attractive" suggestion.** That earlier test scaled **all**
+initializers, which changes the function through the SiLUs; it proved the NPU handles a
+smaller-magnitude graph, **not** that a function-preserving rescale exists. The distinction matters
+and was not sharp enough in §58.6.
+
+**Revised understanding**: the magnitude sensitivity lives in the *intermediate* stages of the
+combined build, not in the final accumulator. Since stages 0+1 and 1+2 are each exact (§58.6) while
+0+1+2 is not, the trigger is the full-depth combination at real-weight magnitudes — a compiler
+fusion/tiling interaction, still not isolated.
+
+**Position unchanged and now better supported**: the head stays on the CPU. The remaining avenues
+are a calibrated INT8/W16A16 head build, or splitting the branch into two loadables (0+1 and 2) with
+the intermediate staged by the host — the pairs are already proven exact, so that is the concrete
+next experiment rather than more rescaling.
