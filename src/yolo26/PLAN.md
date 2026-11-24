@@ -710,8 +710,11 @@ The plan's DSP mask matmul was never built; proto and masks run on the P550, so 
 **no proto readback to attribute** and no per-stage timing. Depends on **Phase I — now SOLVED (§65)**,
 so this is unblocked.
 
-**Status 2026-11-24: PARTIAL — mechanism built and verified, accuracy gate NOT met (§66). The head
-stays on the CPU; nothing was re-placed.**
+**Status 2026-11-24: CLOSED — accuracy, attribution and HW-01 gates MET (§75, §76). The rescaled NPU
+head reproduces the CPU head's detections (max score delta 0.00036, max box delta 0.0215 px). It is
+opt-in via `--head-npu`; the shipped server still uses the CPU head, which is a deployment choice,
+not a correctness limit.** The DSP mask-matmul item is resolved by a measured decision (§76.2): mask
+assembly is 3.14 ms of a 162.7 ms host cost, so the proto convs (159.5 ms) are the real target.
 
 - [x] **Chained session**: `chain NAME MODEL C H W from SRC atom A`, two-pass submit, all loadables
       resident before any submit; `--head-npu` feeds the host decoder from NPU branch outputs.

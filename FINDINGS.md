@@ -5268,3 +5268,65 @@ is untested and is the worthwhile experiment.
 - Mask mAP unchanged at drop **1.099** (§63.4) — the seg path was not modified.
 - DSP mask matmul **resolved by decision**, not implemented, with the measurement above as the reason.
 - `--head-npu` remains **opt-in**; the shipped server still uses the CPU head.
+
+---
+
+## 77. Phase K SOLVED — ">416 does not load" was the MULTI-OUTPUT build, not resolution. 512 and 640 both run
+
+§53 recorded "resolution is a gate, not a speed knob": the head-cut trunk loads at 416 but fails at
+512/640. **That conclusion is wrong.** The gate is the **three-output fused build**, exactly like the
+416 accuracy problem (§55.18). Splitting to one output per loadable fixes it at every size tested.
+
+### 77.1 Controlled comparison — identical graphs, only the size differs
+
+`make_trunk_at.py` re-exports and re-cuts at each size (shapes are folded, so editing the input dim
+is not enough). All three trunks: **167 nodes**, identical op census
+(45 Conv / 45 Sigmoid / 45 Mul / 8 Split / 6 Add / 13 Concat / 3 MaxPool / 2 Resize).
+
+| build | 416 | 480 | 512 |
+| :--- | :--- | :--- | :--- |
+| fused, 3 outputs | loads | **loads** | **FAILS** |
+| split, 1 output each | loads | — | **loads, runs, PASSES** |
+
+**480 loads even fused** — so the old "above 416" boundary was never measured; §53 tested only 416
+and 512/640.
+
+### 77.2 Split loadables run and verify at 512 and 640
+
+Against ORT goldens on the identical letterboxed input, `--verify-golden`, separate dirs:
+
+| output | 512 distance | **640 distance** | 416 distance (§55.18) |
+| :--- | ---: | ---: | ---: |
+| p3 | 4.8361e-04 | **2.2089e-04** | 1.79e-03 |
+| p4 | 1.5721e-03 | **7.1761e-04** | 4.38e-03 |
+| p5 | 4.8546e-03 | **2.3386e-03** | 1.00e-02 |
+
+All **PASS**, and **640 is 4–8× more accurate than 416** on every output. 0 kernel Oops throughout.
+
+### 77.3 Depth bisect localised it before the split test
+
+512 prefixes cut before `/model.12/`, `/model.15/`, `/model.18/` (101 / 117 / 135 nodes, **one** output
+each) all **load**. Only the 167-node **three-output** trunk fails. Combined with §53's own
+"640, backbone only (no Resize) — YES — 218.72 FPS" row, resolution was never the variable.
+
+The fused failure's kernel signature, for the record:
+`dla_get_sram_address:260 memory handle type is error:index=5,memory_type=0` →
+`dsp_tensor_unfold:220 bad memory type 1` → `resolve_dsp_data` → `create_executor` → load returns
+`0xffffffff General ESWIN Subsystem Error`. Both builds declare the same 4 MiB SRAM entry
+(domain=1); the DDR pool grows 6.05 MB (480) → 6.89 MB (512).
+
+### 77.4 A disk-space trap that looks like a compiler limit
+
+The first split-512 compile round aborted with **exit 134** and
+`LLVM ERROR: IO failure on output stream: No space left on device`. The shared `/ipc` tmpfs
+(6.3 GiB) was full from earlier sessions' work dirs. **This is indistinguishable from a graph
+constraint if you only read the exit code.** After freeing space the same three graphs compiled
+exit 0. Check `nospace` in the log before attributing an EsAAC abort to the graph.
+
+### 77.5 What this unlocks, and what is still not done
+
+- **640 detection is now reachable** with the split trunk. The plan's K gate ("a flag/rewrite that
+  loads at 640") is **MET** by the one-output split.
+- **Not done**: the accuracy gates have **not** been re-run at 640. §53's mAP and §63's mask mAP are
+  416 numbers; the plan requires re-running F and G at the new resolution before quoting them.
+- The head branches and the rescale design (§75) were built at 416 and would need rebuilding at 640.

@@ -267,7 +267,7 @@ int main(int argc, char **argv) {
     int img_size = 416;
     float conf = 0.25f, iou = 0.45f;
     int seg_masks = 0, cls_sigmoid = 1;
-    bool head_npu = false;
+    bool head_npu = false, load_only = false;
     float mask_thresh = 0.5f;
     std::string proto_golden, head_from_golden;
     for (int i = 2; i < argc; ++i) {
@@ -282,6 +282,7 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--conf") && i + 1 < argc) conf = std::atof(argv[++i]);
         else if (!std::strcmp(argv[i], "--iou") && i + 1 < argc) iou = std::atof(argv[++i]);
         else if (!std::strcmp(argv[i], "--head-npu")) head_npu = true;
+        else if (!std::strcmp(argv[i], "--load-only")) load_only = true;
         else if (!std::strcmp(argv[i], "--seg") && i + 1 < argc) seg_masks = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--cls-sigmoid") && i + 1 < argc) cls_sigmoid = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--mask-thresh") && i + 1 < argc) mask_thresh = std::atof(argv[++i]);
@@ -380,6 +381,19 @@ int main(int argc, char **argv) {
             ++failures; drv.unload_model(L.mid); drv.mem_free(L.fd); continue;
         }
         live.push_back(L);
+    }
+
+    // --load-only isolates the LOAD gate from the submit path. The >416 failure is at load
+    // (`dla_get_sram_address fail`), and a bad submit can wedge the driver globally, so probing
+    // resolution by submitting would risk a reboot for information load alone already gives.
+    if (load_only) {
+        std::printf("load-only: %zu/%zu loadables loaded and prepared, %d failure(s)\n",
+                    live.size(), m.outs.size(), failures);
+        for (const auto &L : live) { drv.unload_model(L.mid); drv.mem_free(L.fd);
+                                     if (L.ifd) drv.mem_free(L.ifd); }
+        drv.mem_free(in_fd);
+        std::printf("%s\n", failures ? "FAIL" : "PASS");
+        return failures ? 1 : 0;
     }
 
     // One pass per dependency depth: file-fed loadables (depth 0) first, then each chained level.
