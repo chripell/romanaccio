@@ -3740,3 +3740,29 @@ and NCHW output gives **cosine 0.9999999195, distance 8.054e-08 — PASS** again
 output finite and non-degenerate. Also re-checked the 3-output trunk with `PROBE_DUMP_FULL=1`:
 last non-zero byte equals nominal for all three surfaces (346112 / 173056 / 86528), so the trunk
 dumps are complete and its P4/P5 failure is **not** a truncated read.
+
+### 55.14 Multi-conv chains are CORRECT — internal surfaces are not the trunk's problem
+
+Built `bakeoff/make_chain.py` (N convs, optional SiLU between) to test whether EsAAC's *internal*
+surfaces are laid out correctly, since the single-conv input convention is solved (§55.13) but the
+trunk still fails at P4/P5. All fed the same contiguous atom-4 input, all EsAAC exit 0, all outputs
+read as **plain NCHW**, goldens from ORT on the identical graph:
+
+| graph | best layout | cosine | distance | gate |
+| :--- | :--- | ---: | ---: | :--- |
+| 1 conv (control) | NCHW | 0.99999991 | 9.0e-08 | **PASS** |
+| **2 convs** | NCHW | **0.99999985** | **1.54e-07** | **PASS** |
+| 2 convs + SiLU | NCHW | 0.99999976 | 2.42e-07 | **PASS** |
+| 4 convs | NCHW | 0.99999975 | 2.54e-07 | **PASS** |
+
+**So chains of plain convs, with activations, up to 4 deep, are numerically correct.** The compiler's
+internal surface hand-off between convs is fine, and error does not accumulate appreciably with depth
+(distance grows only 9e-08 → 2.5e-07).
+
+**This narrows the trunk fault by elimination.** The trunk contains ops absent from these chains —
+**`Concat`, `Resize`/Upsample (DSP), `MaxPool`, `Split`** — and its P3 (which already sits after an
+upsample+concat) is the one output that passes at 0.99821 while P4/P5 do not. The next probe is
+therefore a chain **with a Concat or a Resize** inserted, not a deeper conv chain.
+
+Reproduce: `make_chain.py --layers 1|2|4 [--silu]`, compile, `npz_to_bins.py export --in-atom 4`,
+`probe_vision_infer`, compare as NCHW.
