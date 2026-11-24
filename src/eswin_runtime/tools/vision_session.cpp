@@ -30,6 +30,7 @@
  */
 
 #include "../src/backend/driver_wrapper.hpp"
+#include "../src/vision/detect_head.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -149,7 +150,7 @@ double cosine(const uint16_t *a, const uint16_t *b, size_t n) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        std::printf("usage: %s <manifest> [--out-dir DIR] [--verify-golden DIR] [--iters N] [--integrity] [--die N]\n",
+        std::printf("usage: %s <manifest> [--out-dir DIR] [--verify-golden DIR] [--iters N] [--integrity] [--die N] [--head WDIR --json OUT --img S]\n",
                     argv[0]);
         return 2;
     }
@@ -157,12 +158,17 @@ int main(int argc, char **argv) {
     int iters = 1;
     bool integrity = false;
     int die = 0;
+    std::string head_dir, json_out;
+    int img_size = 416;
     for (int i = 2; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--out-dir") && i + 1 < argc) out_dir = argv[++i];
         else if (!std::strcmp(argv[i], "--verify-golden") && i + 1 < argc) golden_dir = argv[++i];
         else if (!std::strcmp(argv[i], "--iters") && i + 1 < argc) iters = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--integrity")) integrity = true;
         else if (!std::strcmp(argv[i], "--die") && i + 1 < argc) die = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--head") && i + 1 < argc) head_dir = argv[++i];
+        else if (!std::strcmp(argv[i], "--json") && i + 1 < argc) json_out = argv[++i];
+        else if (!std::strcmp(argv[i], "--img") && i + 1 < argc) img_size = std::atoi(argv[++i]);
         else { std::printf("FAIL: unknown option %s\n", argv[i]); return 2; }
     }
 
@@ -300,6 +306,59 @@ int main(int argc, char **argv) {
                         o.bytes());
         }
     }
+    // Optional host Detect head: run it on the maps we just produced and emit detections.
+    if (!head_dir.empty()) {
+        eswin::vision::HeadWeights hw;
+        std::string herr;
+        if (!hw.load(head_dir, &herr)) {
+            std::printf("FAIL: head weights: %s\n", herr.c_str());
+            ++failures;
+        } else {
+            eswin::vision::HeadConfig hc;
+            hc.img = img_size;
+            std::vector<float> maps[3];
+            int idx = 0;
+            for (const auto &L : live) {
+                if (idx >= 3) break;
+                const uint16_t *pp = static_cast<const uint16_t *>(L.va);
+                const size_t nn = L.spec->bytes() / 2;
+                maps[idx].resize(nn);
+                for (size_t k = 0; k < nn; ++k) maps[idx][k] = h2f(pp[k]);
+                ++idx;
+            }
+            if (idx != 3) {
+                std::printf("FAIL: --head needs exactly 3 feature maps, got %d\n", idx);
+                ++failures;
+            } else {
+                auto raw = eswin::vision::detect_head_raw(hw, hc, maps[0].data(),
+                                                          maps[1].data(), maps[2].data(), &herr);
+                if (raw.empty()) {
+                    std::printf("FAIL: head: %s\n", herr.c_str());
+                    ++failures;
+                } else {
+                    auto dets = eswin::vision::nms_from_raw(raw, hc);
+                    std::printf("  head: %zu detections\n", dets.size());
+                    if (!json_out.empty()) {
+                        std::ofstream jf(json_out);
+                        if (!jf) { std::printf("FAIL: cannot write %s\n", json_out.c_str()); ++failures; }
+                        else {
+                            jf << "[";
+                            for (size_t i = 0; i < dets.size(); ++i) {
+                                const auto &d = dets[i];
+                                if (i) jf << ",";
+                                jf << "{\"category_id\":" << d.cls
+                                   << ",\"bbox\":[" << d.x1 << "," << d.y1 << ","
+                                   << (d.x2 - d.x1) << "," << (d.y2 - d.y1) << "]"
+                                   << ",\"score\":" << d.score << "}";
+                            }
+                            jf << "]\n";
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Phase D gate integrity: a gate that cannot fail is worthless. Re-submit for determinism,
     // perturb the input to prove the comparison is sensitive, then restore and require the
     // baseline to reproduce exactly. Non-finite counts as movement, never as "no change".

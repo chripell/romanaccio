@@ -97,9 +97,9 @@ $(TOOL_CHAT): tools/eswin_chat.cpp $(OBJS)
 	$(CXX) $(CXXFLAGS) $< $(OBJS) -o $@ $(LDFLAGS)
 	@echo "Built: $@"
 
-$(TOOL_VISION): tools/vision_session.cpp $(OBJS)
+$(TOOL_VISION): tools/vision_session.cpp src/vision/detect_head.cpp $(OBJS)
 	@mkdir -p $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) $< $(OBJS) -o $@ $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) tools/vision_session.cpp src/vision/detect_head.cpp $(OBJS) -o $@ $(LDFLAGS)
 	@echo "Built: $@"
 
 $(TOOL_HEADCHK): tools/vision_head_check.cpp src/vision/detect_head.cpp
