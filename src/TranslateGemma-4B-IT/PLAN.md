@@ -191,7 +191,7 @@ Per layer per token: `4 KV heads × 256 dim × 2 (K,V) × 2 B` = **4096 B**.
 
 So 8K costs ~290 MB total, not the ~0.5 GiB/die the old draft assumed for a *smaller* context.
 INT8 KV (the LFM3 SWAR path) halves it again. **Compile the global KV for a declared budget**
-(8K suggested) and clamp `prompt + generation` to it — the Issue #47 corruption class is exactly
+(8K working assumption, decision deferred to Phase A per §7) and clamp `prompt + generation` to it — the Issue #47 corruption class is exactly
 what happens when this is left implicit (`FINDINGS.md` §5, §11).
 
 ### 3.4 HW-02: flush is whole-allocation and NUMA-local
@@ -306,7 +306,7 @@ weight blobs cannot be reused across them.
 - Gemma's `(1 + γ)` RMSNorm fold is a weight-side transform at export; keep it out of the runtime.
 - **No soft-capping** (both caps are `null` in Gemma-3) — do not port Gemma-2's tanh caps.
 
-### 5.4 Reuse the published INT8 weights instead of re-quantizing
+### 5.4 Reuse the published INT8 weights instead of re-quantizing *(decided: this is the path)*
 
 The `.task` already contains per-channel INT8 weights and scales. Our NVDLA weight tiler is proven
 byte-exact against EsAAC's own output (`maxdiff = 0`, §39), so the cheap path is:
@@ -323,7 +323,36 @@ proves awkward — and if so, §46 says per-channel INT8 weights are safe, so th
 Each phase has a gate that can fail. Following the LFM3 lesson (§42), **gates must be able to
 fail**: assert on counts and log contents, never on exit status alone.
 
-### Phase A0 — Access (blocker, needs the user)
+### Phase A-1 — Quality bake-off (GATE: decides whether this port happens at all)
+
+The point is to find out whether a dedicated MT model actually beats what already runs, **before**
+spending weeks on a ~3× slower one. It does not need TranslateGemma's weights, so the HF gating
+does not block it.
+
+- **References, not the gated model**: score against **human references** from a public test set —
+  FLORES-200 devtest (CC-BY-SA, 200 languages) or a WMT test set. This measures absolute translation
+  quality, which is the question that matters; agreement with TranslateGemma would not.
+- **Systems under test**, both already deployed on `roma` with OpenAI endpoints:
+  `LFM2.5-8B-A1B` (`:8089`, 11–12 tok/s) and `LFM3-1.7B` (`:8088`, 8.96 tok/s), prompted for
+  translation with the same instruction wording.
+- **Sample**: ~20–50 sentences per pair across ≥4 pairs, deliberately including a mid/low-resource
+  pair — that is where a dedicated MT model should earn its keep, and where a general model is
+  most likely to fail.
+- **Metrics**: `sacrebleu` BLEU + chrF (cheap, no model download). Add COMET
+  (`Unbabel/wmt22-comet-da`, public) only if BLEU is ambiguous — it is a ~2 GB download and a GPU/CPU
+  pass, so it is a second step, not a first one.
+- **Comparison bar**: Google's published TranslateGemma numbers on the same test set, if the model
+  card or announcement reports them; otherwise treat the bake-off as establishing our own baseline
+  and record it here.
+- **Also record wall-clock per sentence** for each system, so the quality delta is weighed against
+  the ~3× latency cost rather than in isolation.
+
+**Gate / decision rule**: proceed to Phase A only if the existing models are *materially* worse on
+the pairs we care about. If they are close, **stop** — the honest outcome is that this board already
+translates well enough at 3× the speed, and the plan stays as reference. Write the result into this
+file either way, including the negative result.
+
+### Phase A0 — Access (blocker, needs the user; only if A-1 says proceed)
 - [ ] Accept the Gemma licence on HF for `google/translategemma-4b-it` **and**
       `litert-community/TranslateGemma-4B-IT`; both are gated (confirmed: raw config → **401**).
 - [ ] Confirm an HF token is available to the download tooling.
@@ -385,15 +414,18 @@ fail**: assert on counts and log contents, never on exit status alone.
 
 ---
 
-## 7. Open Questions (answers change the plan)
+## 7. Decisions Taken (2026-11-24)
 
-1. **Is dedicated MT quality the requirement?** If prompting LFM2.5-8B-A1B (already at 11–12 tok/s)
-   translates well enough, this port costs weeks for a ~3× slower model. A 20-sentence BLEU/COMET
-   comparison against the existing model would settle it in an afternoon.
-2. **HF licence/token** — both repos are gated; nothing can be downloaded until that is accepted.
-3. **Context budget**: 8K is suggested (KV ~290 MB). Document translation may want 32K (~671 MB,
-   still affordable) — but it changes the compiled KV length and must be decided before Phase B.
-4. **Weight source**: LiteRT `.task` (already INT8, recommended) vs SafeTensors + our calibration.
+1. **Bake-off first.** The port does **not** start until Phase A-1 shows a material quality gap
+   between TranslateGemma and the models already running here. This is a gate, not a suggestion.
+2. **Context budget: deferred to Phase A.** Decide after reading the target's own config and prompt
+   template; 8K (~290 MB KV) is the working assumption, 32K (~671 MB) is affordable if document
+   translation is the use case. Must be settled before Phase B, since KV length is compiled in.
+3. **Weight source: the LiteRT `.task`.** Reuse Google's per-channel INT8 weights and scales; we
+   calibrate only activation boundaries (§5.4). SafeTensors remains the fallback if the `.task`
+   layout proves awkward.
+4. **Still blocked on the user**: HF Gemma licence acceptance + token. Note this blocks *the port*,
+   **not** the bake-off — Phase A-1 needs neither (see below).
 
 ---
 
