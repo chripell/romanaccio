@@ -37,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -148,18 +149,20 @@ double cosine(const uint16_t *a, const uint16_t *b, size_t n) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        std::printf("usage: %s <manifest> [--out-dir DIR] [--verify-golden DIR] [--iters N] [--integrity]\n",
+        std::printf("usage: %s <manifest> [--out-dir DIR] [--verify-golden DIR] [--iters N] [--integrity] [--die N]\n",
                     argv[0]);
         return 2;
     }
     std::string out_dir = ".", golden_dir;
     int iters = 1;
     bool integrity = false;
+    int die = 0;
     for (int i = 2; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--out-dir") && i + 1 < argc) out_dir = argv[++i];
         else if (!std::strcmp(argv[i], "--verify-golden") && i + 1 < argc) golden_dir = argv[++i];
         else if (!std::strcmp(argv[i], "--iters") && i + 1 < argc) iters = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--integrity")) integrity = true;
+        else if (!std::strcmp(argv[i], "--die") && i + 1 < argc) die = std::atoi(argv[++i]);
         else { std::printf("FAIL: unknown option %s\n", argv[i]); return 2; }
     }
 
@@ -167,7 +170,9 @@ int main(int argc, char **argv) {
     EswinDriver &drv = EswinDriver::instance();
     if (!drv.initialize()) { std::printf("SKIP: no NPU hardware\n"); return 2; }
     // Init ordering is mandatory: device count before set_device/load/prepare.
-    if (drv.set_device(0) != 0) { std::printf("FAIL: set_device(0)\n"); return 1; }
+    if (drv.set_device(static_cast<uint16_t>(die)) != 0) {
+        std::printf("FAIL: set_device(%d)\n", die); return 1;
+    }
 
     const size_t in_bytes = static_cast<size_t>(m.in_C) * m.in_H * m.in_W * 2;
     std::vector<uint16_t> raw;
@@ -185,7 +190,7 @@ int main(int argc, char **argv) {
 
     uint64_t in_fd = 0;
     if (drv.mem_alloc(&in_fd, (in_bytes + 4095) & ~4095ull, CacheMode::Cached,
-                      "mmz_nid_0_part_0") != 0) {
+                      die == 0 ? "mmz_nid_0_part_0" : "mmz_nid_1_part_0") != 0) {
         std::printf("FAIL: mem_alloc input\n"); return 1;
     }
     void *in_va = drv.mem_mmap(in_fd, (in_bytes + 4095) & ~4095ull, CacheMode::Cached);
@@ -202,7 +207,8 @@ int main(int argc, char **argv) {
     for (const auto &o : m.outs) {
         Live L{};
         L.spec = &o;
-        if (drv.mem_alloc(&L.fd, kEntrySize, CacheMode::Cached, "mmz_nid_0_part_0") != 0) {
+        if (drv.mem_alloc(&L.fd, kEntrySize, CacheMode::Cached,
+                          die == 0 ? "mmz_nid_0_part_0" : "mmz_nid_1_part_0") != 0) {
             std::printf("FAIL: mem_alloc %s\n", o.name.c_str()); ++failures; continue;
         }
         L.va = drv.mem_mmap(L.fd, kEntrySize, CacheMode::Cached);
@@ -233,6 +239,7 @@ int main(int argc, char **argv) {
         t.inputFdNum = 1; t.inputFd[0] = id;
         t.outputFdNum = 1; t.outputFd[0] = L.od;
         int rc = 0;
+        const auto t0 = std::chrono::steady_clock::now();
         for (int it = 0; it < iters; ++it) {
             std::memset(&t.sdkPrivate, 0, sizeof(t.sdkPrivate));
             t.state = 0;
@@ -244,6 +251,10 @@ int main(int argc, char **argv) {
             }
         }
         if (rc != 0) continue;
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        std::printf("  %-6s die%d %d submits %.3f ms total, %.4f ms/submit\n",
+                    o.name.c_str(), die, iters, ms, ms / (iters > 0 ? iters : 1));
         const uint16_t *p = static_cast<const uint16_t *>(L.va);
         const size_t n = o.bytes() / 2;
         bool any = false, finite = true;

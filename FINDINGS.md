@@ -4119,3 +4119,43 @@ these three geometries only), but the sample is now within an order of magnitude
 
 Phase D's stated gates — 0 HW-01 failures, no Oops, deterministic across runs, ≥10k-frame soak — are
 therefore **met for the FP16 416 single-die path**. Dual-die remains Phase E work.
+
+## 58. Phase E — measured throughput and dual-die scaling for the split-loadable vision path
+
+`vision_session` gained `--die N` (NUMA-correct pool: `mmz_nid_0_part_0` / `mmz_nid_1_part_0`) and
+per-loadable submit timing.
+
+### 58.1 Per-loadable cost, and the price of the correctness fix
+
+Die 0, 200 submits each, FP16 416:
+
+| loadable | ms/submit |
+| :--- | ---: |
+| `only_p3` | 2.5536 |
+| `only_p4` | 2.7350 |
+| `only_p5` | 2.8917 |
+| **sum (one frame, 3 passes)** | **8.1803** |
+
+The fused 3-output trunk ran in **2.8672 ms** (§55.4) but was numerically wrong on P4/P5. The
+correct split costs **8.18 ms of NPU time per frame — 2.85× the fused build**. That is the measured
+price of §55.18's correctness fix, and it is a real regression in throughput, not a free win.
+
+### 58.2 Dual-die 2-stream scaling — gate met
+
+Two processes, one per die, NUMA-pinned (`--physcpubind=0-3 --membind=0` / `4-7 --membind=1`),
+400 frames each:
+
+| configuration | frames | wall | FPS |
+| :--- | ---: | ---: | ---: |
+| single die (Die 0) | 400 | **3.696 s** | **108.2** |
+| dual die concurrent | 800 | **4.038 s** | **198.1** |
+
+**End-to-end wall scaling 1.83×** — meets the plan's ≥1.8× gate. Submit-time-only scaling is
+**2.03×** (single 3276.6 ms/400 vs dual max 3230.0 ms/800), matching the YOLOv3 **2.00×** reference;
+the gap between 1.83× and 2.03× is the fixed load/prepare/teardown cost paid once per process.
+Both processes reported PASS, `dmesg` 0 Oops.
+
+**These are NPU-only figures.** The host Detect head adds **3.02 s per frame** (§56.4) and dominates
+everything: end-to-end detection is currently **~0.33 FPS**, not 108/198. The head is the bottleneck
+by three orders of magnitude and is the first thing Phase E optimisation must address — vectorising
+and threading the conv loops, or moving the head's convs to the NPU as separate loadables.
