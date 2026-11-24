@@ -1,0 +1,24 @@
+[Unit]
+Description=roma vision detection service (EIC7702 NPU trunk + CPU head)
+Documentation=file:///home/chri/vision_work/yolo26_server/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=chri
+WorkingDirectory=/home/chri/vision_work/yolo26_server
+# /dev/npu* are 0660 root:root by default. Either install the udev rule from
+# findings/CPU_NPU_PROTOCOL.md (MODE="0666") or run this unit as root; without one of
+# those the pipeline reports ready=false and /v1/detect returns 503.
+ExecStart=/usr/bin/python3 -u server.py --work-dir /home/chri/vision_work --port 8090
+Restart=on-failure
+RestartSec=5
+# A submit that never returns is the driver-wedge signature. The server bounds each inference
+# itself (--timeout) and answers 504; this is the outer backstop.
+TimeoutStopSec=30
+StandardOutput=append:/home/chri/vision_work/server.log
+StandardError=append:/home/chri/vision_work/server.log
+
+[Install]
+WantedBy=multi-user.target

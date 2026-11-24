@@ -506,59 +506,78 @@ Reproduce: `prep_coco_subset.py` → `run_board_subset.sh` → `score_map.py`.
 Detection must be green first: seg reuses the whole backbone/neck and adds a proto branch, so it is
 an increment, not a second port. Measured basis in §3.2.
 
-- [ ] Export `yolo26n-seg` e2e at opset 13 (done: `bakeoff/inventory_seg.json`) and build its golden
-      on the 3090 — **including mask logits**, not just boxes.
-- [ ] **Resolve `ConvTranspose`**: the only DSP kernels are `s8s8` (`_clip`, `_lut`), no FP16. Either
-      quantize the proto upsample to INT8 or re-express it as `Resize`+`Conv`. Measure both against
-      the golden; do not assume the INT8 path preserves mask quality.
-- [ ] Quantize the proto branch with its own calibration — mask logits have a different dynamic
-      range from box regression, and §46's lesson is that boundaries are what break.
-- [ ] **Mask assembly on DSP** (`libes_onnx_matmul_s8s8.so`) rather than the P550; threshold
+**Status 2026-11-24: PARTIAL — trunk on NPU verified, proto placement decided (CPU), host proto and
+mask accuracy NOT implemented.** Evidence in FINDINGS §61/§61.1. No segmentation accuracy claim
+exists yet, and the UI/API deliberately do not advertise the task.
+
+- [x] Export seg e2e at opset 13 (`bakeoff/inventory_seg.json`) and build the golden on the 3090.
+      Working graph is **yolov8n-seg**; YOLO26's C2PSA still does not compile (§55).
+- [x] Seg trunk on the NPU: p3 1.58e-03, p4 2.96e-03, p5 4.86e-03 vs golden.
+- [x] **Resolve `ConvTranspose`** — but not by either route originally proposed. It is a *learned*
+      deconv (8410 distinct weights), so `Resize` cannot replace it. The exact identity
+      `ConvTranspose(k2,s2,p0) ≡ Conv1x1(Cin→4·Cout) + PixelShuffle(2)` is implemented in
+      `bakeoff/deconv_to_convshuffle.py` and host-verified at cosine 0.999998 / max_abs 0.0019.
+      All three proto parts compile; the whole-proto submit hangs and wedges the driver.
+- [x] **Placement decision: proto on the CPU**, consistent with the head decision. `proto_a` on
+      silicon fails at 0.42705 — the same undiagnosed NPU-conv-with-real-weights issue as the head
+      (§59 retracts the earlier "activation magnitude" diagnosis; it is still open).
+- [ ] **Host proto implementation**: 3 convs + the conv1x1/pixel-shuffle upsample + tail, then mask
+      assembly (coefficients × proto, crop to box, sigmoid, threshold).
+- [ ] Quantize the proto branch with its own calibration — deferred while it runs on the CPU.
+- [ ] Mask assembly on DSP (`libes_onnx_matmul_s8s8.so`) — deferred for the same reason; threshold
       detections *before* assembly so the matmul covers kept instances only.
-- [ ] Proto buffer `Cached` + explicit invalidate; keep surfaces entry-sized (HW-06).
-- [ ] Re-run `stress_hw01_probe` for the **new** proto/`ConvTranspose` geometries — immunity is
-      per-geometry and does not carry over from the detection sweep.
-- [ ] Accuracy: **mask mAP50-95** on the COCO val subset, INT8 vs FP32 golden, alongside box mAP.
-- **Gate**: mask mAP drop < 1.5 vs golden; per-frame readback and cache-maintenance cost measured
-      and attributed; no HW-01 failures on the new geometries.
+- [ ] Proto buffer `Cached` + explicit invalidate; entry-sized surfaces (HW-06) — applies once any
+      part of the proto returns to the NPU.
+- [ ] Re-run `stress_hw01_probe` for the new proto geometries — immunity is per-geometry.
+- [ ] Accuracy: **mask mAP50-95** on the COCO val subset vs the FP32 golden, alongside box mAP.
+- **Gate — NOT MET**: mask mAP drop < 1.5 vs golden; per-frame readback and cache-maintenance cost
+      measured and attributed; no HW-01 failures on the new geometries.
 
 ### Phase H — Product surface: production API + test web UI + camera — **flash**
 
 Two surfaces, deliberately separated: an **API for production**, and a **web UI for exercising the
 functions by hand** (user request). The UI is a test harness, not the product.
 
-- [ ] **CLI first**: `yolo26_app --image/--video/--camera`, `--task detect|segment`, annotated
-      output, JSON detections.
-- [ ] **Production API** (board-side, `src/yolo26/server.py`): FastAPI, **no pydantic v2 models** —
+**Status 2026-11-24: detection path MET and verified live on `roma`; video/camera/segment deferred.**
+Evidence in FINDINGS §62 and `src/yolo26/README.md`.
+
+- [x] **Production API** (board-side, `src/yolo26/server.py`): FastAPI, **no pydantic models** —
       `roma` has pydantic 1.10, which is exactly why `src/lfm3_harness/` runs there and
-      `lfm3_openai_server.py` cannot. Endpoints:
-      - `GET /healthz`, `GET /v1/models` (variants + tasks actually compiled and reachable)
-      - `POST /v1/detect` and `POST /v1/segment` — multipart image or JSON base64 → boxes, classes,
-        scores, and for seg either RLE/polygon masks or a PNG mask layer
-      - `POST /v1/infer` with a `task` field, for callers that want one entry point
-      - video: `GET /v1/stream/{id}` MJPEG with per-frame telemetry
-      - every response carries `n_submits`, `ms_npu`, `ms_dsp`, `ms_readback`, `ms_post`, so a slow
-        frame is attributable rather than mysterious
-- [ ] **Test web UI** (`web/index.html`, `app.js`, `styles.css`, zero build — harness pattern):
-      - **drag-and-drop / file-picker image upload** → detect or segment → render the image with
-        boxes, labels, scores and **mask overlays** (per-class colours, opacity slider)
-      - task selector (detect / segment), variant selector (n / s), confidence and IoU sliders
-      - side-by-side **golden vs NPU** mode: upload once, show the 3090 FP32 reference beside the
-        board result with per-output cosine — makes the differential gate visible instead of a
-        number in a log
-      - per-request timing breakdown panel fed by the telemetry above
-      - camera/RTSP live view with overlaid detections, FPS and latency
-      - **capability-gated**: only show tasks/variants that `/v1/models` reports available; never
-        advertise a camera that is not reachable
+      `lfm3_openai_server.py` cannot. No PIL either; image work is OpenCV + numpy.
+      - [x] `GET /healthz` (with request/failure/latency stats), `GET /v1/models` (tasks and
+            loadables actually present on disk)
+      - [x] `POST /v1/detect` — multipart image → boxes/classes/scores in **original image pixels**
+      - [x] `GET /v1/samples`, `GET /v1/samples/{name}` (basename-only; traversal rejected)
+      - [x] Error codes: `400` bad image/thresholds, `502` backend non-zero exit with its log,
+            `503` not ready, `504` inference timeout (the driver-wedge signature)
+      - [x] One NPU submit at a time (`NPU_LOCK`, HW-05), blocking work in a threadpool so
+            `/healthz` stays responsive; startup warmup pays the cold-start cost
+      - [ ] `POST /v1/segment`, `POST /v1/infer` with a `task` field — blocked on Phase G
+      - [ ] video `GET /v1/stream/{id}` MJPEG
+      - [ ] per-stage telemetry `n_submits`/`ms_npu`/`ms_dsp`/`ms_readback`/`ms_post`. Today the
+            response carries `ms` (inference) and `queued_ms` (lock wait) only; the finer split
+            needs `vision_session` to emit it.
+- [x] **Test web UI** (`web/index.html`, `app.js`, `styles.css`, zero build, zero CDN):
+      - [x] drag-and-drop / file-picker upload → boxes, labels, scores on a canvas
+      - [x] *Load sample* button so the flow can be exercised without hunting for an image
+      - [x] confidence / IoU sliders, detection table, raw-JSON panel, timing panel naming both
+            devices (trunk NPU die N · head CPU)
+      - [x] **capability-gated**: Segment is shown disabled with a *not ready* badge rather than
+            advertised; the banner reports missing loadables
+      - [ ] mask overlays + opacity slider, variant selector — blocked on Phase G / second variant
+      - [ ] side-by-side golden-vs-NPU mode with per-output cosine
+      - [ ] camera/RTSP live view
+- [ ] **CLI** `yolo26_app --image/--video/--camera`. `vision_session --head --json` already covers
+      the batch path, so this is a convenience wrapper, not new capability.
 - [ ] V4L2/RTSP capture into MMZ; zero-copy where the driver allows.
-- [ ] `deploy/yolo26.service` + `start_roma_yolo26.sh` following the harness deploy pattern;
-      document `sudo`/udev needs for `/dev/npu*`.
-- [ ] Tests: offline host suite with a mock daemon **plus a live `roma` suite** — upload→detect,
-      upload→segment, mask correctness against golden, MJPEG abort, backend-death `502/504`, clean
-      teardown.
-- **Gate**: live LAN verification on `roma` for both tasks; UI renders masks correctly for a known
-      image; unsupported task/variant rejected cleanly; two concurrent streams; no Oops;
-      `PORTS_FREE`, `setDevice=0`, clean `dmesg` after teardown.
+- [x] `deploy/yolo26.service`; `sudo`/udev needs for `/dev/npu*` documented in the unit and README.
+- [x] Tests: `test_server.py --offline` (letterbox round-trip + capability gating, no NPU) **and a
+      live `roma` suite** (determinism, conf monotonicity, box scale/bounds, error codes, traversal,
+      latency spread, 4-way concurrency), plus `ui_smoke.mjs` driving a real Chromium over CDP.
+      - [ ] segment/mask correctness, MJPEG abort — deferred with the features
+- **Gate (detection scope) — MET**: offline 22/22, live 25/25, browser 7/7 on `roma`; unsupported
+      task rejected cleanly; 4 concurrent requests serialized with identical results and no Oops.
+      Full gate still owes the segment task and two concurrent streams.
 
 ---
 

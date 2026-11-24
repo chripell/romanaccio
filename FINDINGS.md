@@ -4454,3 +4454,79 @@ The seg **trunk** stays on the NPU — it passes at 1.58e-03 / 2.96e-03 / 4.86e-
 **Not yet done**: the CPU proto (3 convs + the deconv) and mask assembly are not implemented, and mask
 mAP is unmeasured. Phase G is therefore **partial**: trunk verified on silicon, proto placement
 decided, host implementation outstanding. No segmentation accuracy claim is made.
+
+---
+
+## 62. Phase H — board detection service + zero-build test UI, verified live on roma
+
+`src/yolo26/server.py` + `src/yolo26/web/` expose the Phase C–F pipeline (NPU trunk, CPU head) as a
+JSON API and a hand-operable browser bench. Everything below was measured on `roma`, not simulated.
+
+### 62.1 The board can serve FastAPI, but only without pydantic models
+
+Confirmed on the target: `fastapi 0.101.0`, `uvicorn 0.27.1`, `numpy 1.26.4`, `cv2 4.6.0`,
+`multipart 0.0.9`, **pydantic 1.10**, **no PIL**. So the `src/lfm3_harness/` pattern is the one to
+follow: plain dicts in and out, no `BaseModel`, no v2 `ConfigDict`. Image work is OpenCV + numpy.
+This is the same constraint that keeps `lfm3_openai_server.py` off the board (§ earlier LFM3 notes).
+
+### 62.2 A single request must not run two NPU submits concurrently
+
+The vendor runtime keeps device state in process-global statics and takes a cross-die lock per
+`setDevice` (HW-05). The server therefore holds a `threading.Lock` around the whole
+`vision_session` invocation and runs that blocking work in Starlette's threadpool, so `/healthz`
+stays responsive while the NPU is busy. Measured with 4 simultaneous uploads: all HTTP 200,
+byte-identical detections, `queued_ms` = 0 / 1114 / 2916 / 2189 — i.e. genuinely serialized.
+
+**Report inference and queue time separately.** The first implementation timed from before the
+lock, so a 1131 ms inference behind three others reported `ms = 3256`. `ms` is now inference only
+and `queued_ms` carries the wait; conflating them makes a loaded board look like a slow model.
+
+### 62.3 Cold start is real; pay it before the first request
+
+The very first `/v1/detect` after server start hung past a 120 s timeout, while the *same* image run
+manually from the shell took **0.878 s**, and every subsequent request took ~1.13 s. The kernel log
+showed DSP domains powering on and off around that first attempt. The root cause was **not**
+established — it is recorded as an observation, not a diagnosis. Two mitigations, both honest about
+that: a startup **warmup** inference on a flat image (measured 1031–1300 ms), and a bounded
+per-inference timeout that answers **504** with the partial log instead of an unhandled 500. A
+submit that never returns is the driver-wedge signature, not a slow model.
+
+### 62.4 Measured results
+
+| Check | Result |
+|-------|--------|
+| `test_server.py --offline` (letterbox round-trip, capability gating) | **22/22 PASS** |
+| `test_server.py --n 10` live on roma | **25/25 PASS** |
+| Inference latency, 10 runs | min 1125 / p50 **1131** / max 1145 ms |
+| Startup warmup | 1031 ms |
+| 4 concurrent uploads | all 200, identical results, serialized |
+| `ui_smoke.mjs` real Chromium over CDP | **7/7 PASS**, 8/8 requests 200, no page errors |
+
+COCO val2017 `000000000139.jpg` (640×426) → 6 detections, boxes in **original pixels**:
+tv 0.909, chair 0.803, chair 0.687, person 0.634, vase 0.451, clock 0.311. Semantically correct for
+that image, and the rendered overlay lands on the right objects
+(`src/yolo26/docs/phase_h_ui_detect.png`).
+
+The offline suite had to run **on the board**: the shared dev-host venv has no `cv2`. The tests are
+hardware-independent, so this changes nothing about what they prove.
+
+### 62.5 Verifying a UI needs more than a screenshot
+
+`firefox --headless --screenshot` fires at the load event, so it captured the page while the
+capability banner still read "checking capabilities…" — a green-looking image that proved nothing
+about the async path. The kept reproducible driver is `src/yolo26/ui_smoke.mjs`: node ≥ 22 has a
+built-in `WebSocket`, so it drives Chromium over CDP with **zero npm dependencies**, clicks
+*Load sample* → *Run on NPU*, and asserts the table has real class names, the timing panel names
+both devices, and **the canvas has actually been painted** (272640 opaque pixels). Row count alone
+would not prove rendering — an undrawn canvas is uniformly transparent.
+
+A *Load sample* button backed by `GET /v1/samples` was added for this: it is genuinely useful for
+hand-testing, and it makes the upload flow drivable without a file-picker dialog.
+
+### 62.6 Scope actually shipped
+
+Detect only. `POST /v1/segment`, MJPEG video, camera/RTSP, mask overlays, the golden-vs-NPU
+side-by-side view and per-stage telemetry (`ms_npu`/`ms_dsp`/`ms_readback`/`ms_post`) are **not**
+implemented. Segment is shown **disabled with a "not ready" badge** rather than advertised, because
+Phase G's host proto and mask mAP are outstanding (§61.1). `deploy/yolo26.service` is provided and
+documents the `/dev/npu*` udev/`sudo` requirement.
