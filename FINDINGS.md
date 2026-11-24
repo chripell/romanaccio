@@ -3503,3 +3503,49 @@ This retroactively explains why atom16 made P5 *worse* (§55.4).
 **Revised next step**: determine the multi-atom **input** convention, using `model.0` as the known-good
 anchor and a C=64 standalone conv as the failing case. The trunk's internal P4/P5 divergence is a
 separate question and should not be conflated with this one.
+
+### 55.8 The exact NPU tensor layout, derived not guessed — and dense convs still fail under it
+
+Guessing layouts had failed repeatedly, so `bakeoff/make_identity_probe.py` makes the op
+**transparent**: a conv whose weight is the identity (center tap for 3×3), fed inputs whose values
+*are* position tags. The output then reports which input position landed at each output slot.
+FP16 holds integers exactly only to 2048, so at real geometry use **per-axis tags** (`--tag channel`,
+`h`, `w`) in three runs and combine — each stays small enough to be exact.
+
+**Derived layout, verified on all 173,056 positions × 3 axes** (C=64, 52×52, 3×3, s1, p1):
+
+```
+NPU flat order = [ C/4 , W%4 , C%4 , H , ceil(W/4) ]
+  c = cg*4 + cr ,  w = wb*4 + wr
+```
+
+i.e. a **4-channel atom with W de-interleaved by 4**. The innermost run is w = 0,4,8,…,48; then h;
+then c; then the w-residue. **This is why every earlier search missed it**: the family covered
+*contiguous* h/w bands, never a *strided* w interleave.
+
+Inverse (`undo`) verified as a positive control: it reconstructs the NCHW channel/h/w tag arrays
+**exactly** for all three probes.
+
+Layout is **not universal** — it varies with kernel and geometry:
+| probe | layout that restores identity exactly |
+| :--- | :--- |
+| 1×1, C=64, 4×4 | atom16 `[C/16,H,W,16]` |
+| 3×3, C=64, 4×4 | atom4 `[C/4,H,W,4]` |
+| 3×3, C=64, 52×52 | **strided atom4** `[C/4,W%4,C%4,H,ceil(W/4)]` |
+
+**But applying the verified layout to real convs does NOT fix them**: `conv16_s1` 0.0966,
+`conv16_s1+SiLU` 0.0961 (vs 0.167 / 0.184 raw). So layout is necessary but not sufficient.
+
+**The remaining discriminator is weight density.** At *identical* geometry (C=64→64, 3×3, s1, p1,
+52×52):
+- **identity / center-tap weights → EXACT** (all tags correct).
+- **dense random weights → wrong** (raw 0.354, strided-atom4 0.032, atom8 0.014, atom16 0.002).
+
+Kernel-order hypotheses tested against the dense dump and **all falsified**: flipHW 0.348, flipH
+0.353, flipW 0.349, input/output channel transpose 0.024 — none beats the as-is 0.354.
+
+**So: activations and their layout are correct; a dense 3×3 conv computes the wrong thing.** The
+suspicion now sits on the **weight blob's channel/tap ordering** as baked by EsAAC versus what the
+hardware reads — identity weights are invariant to most such permutations, dense weights are not.
+Next: inspect the compiled weight region with `eswin_compiler`'s `ModelReader` and compare its
+declared layout against the activation atom order derived here.
