@@ -338,12 +338,21 @@ does not block it.
 - **Sample**: ~20–50 sentences per pair across ≥4 pairs, deliberately including a mid/low-resource
   pair — that is where a dedicated MT model should earn its keep, and where a general model is
   most likely to fail.
-- **Metrics**: `sacrebleu` BLEU + chrF (cheap, no model download). Add COMET
-  (`Unbabel/wmt22-comet-da`, public) only if BLEU is ambiguous — it is a ~2 GB download and a GPU/CPU
-  pass, so it is a second step, not a first one.
-- **Comparison bar**: Google's published TranslateGemma numbers on the same test set, if the model
-  card or announcement reports them; otherwise treat the bake-off as establishing our own baseline
-  and record it here.
+- **Metrics**: `sacrebleu` BLEU + chrF, one signature for every system, recorded in the report.
+  Per-language tokenizers (`zh`, `ja-mecab`) with a **loud** fallback if unavailable. Add COMET
+  (`Unbabel/wmt22-comet-da`, public) only if BLEU is ambiguous — a ~2 GB download, so a second step.
+- **Comparison bar — run the reference locally, do not quote published numbers.** Cross-paper BLEU
+  is not comparable (test set, split, detokenization and scoring signature must all match), so the
+  reference runs on a **CUDA box (RTX 3090, 24 GB)** in bf16 under the identical protocol:
+  `google/translategemma-4b-it` if the licence is accepted, else `unsloth/gemma-3-4b-it` (same base,
+  ungated) plus `facebook/nllb-200-distilled-600M` as a dedicated-MT yardstick. bf16 avoids adding a
+  quantization confound to the reference side.
+- **Harness**: [`bakeoff/`](bakeoff/) — `run_bakeoff.py` (hf + openai backends, one scorer, recorded
+  protocol), `make_sample.py` (FLORES-200 → JSONL), `systems.example.json`, and `bakeoff/README.md`
+  with the full setup for the GPU box. `--self-test` is a negative control and must pass first
+  (verified: perfect 100.00 / garbled 5.24 / empty 0.00 BLEU).
+- **Known confound, recorded not hidden**: the board systems are quantized INT8/INT16 while the
+  reference is bf16. That is the correct *product* comparison, but it is not architecture-only.
 - **Also record wall-clock per sentence** for each system, so the quality delta is weighed against
   the ~3× latency cost rather than in isolation.
 
