@@ -4600,3 +4600,56 @@ passes with the seg-capable binary (p50 1118 ms, 0 kernel Oops).
 
 Reproduce: `export_seg_weights.py` → `make_seg_golden.py` (single image) or `prep_seg_subset.py`
 (subset) → `run_board_seg_subset.sh` → `score_segm.py`.
+
+---
+
+## 64. Segmentation in the API and UI — and an RLE encoder that silently shortened every mask
+
+`POST /v1/segment` and the UI's Segment task now work on `roma`, with per-instance mask overlays.
+`/v1/models` advertises `detect` and `segment` only when the respective loadables and weights exist.
+
+### 64.1 `np.diff(idx)` is not a complete RLE
+
+The first encoder used the familiar one-liner:
+
+```python
+idx = np.flatnonzero(np.diff(np.concatenate(([0], flat, [0]))))
+counts = np.diff(idx)                      # WRONG
+```
+
+It drops the **leading zeros run**. On the sample image the encoding covered **62287 of 272640**
+pixels; the decoder ran out of counts and left the tail zero, which rendered as a mask smeared
+across the whole left of the frame. It also produced *no counts at all* for an all-zero mask,
+which raised inside the endpoint and returned a non-JSON 500.
+
+Both ends are boundaries:
+
+```python
+counts = np.diff(np.concatenate(([0], idx, [flat.size])))
+```
+
+The leading `0` supplies a zero-length first run when the mask starts at 1; the trailing `size`
+supplies the final run, and gives an all-zero mask its single run of `size`. The function now
+asserts `sum(counts) == flat.size` rather than trusting the idiom.
+
+**What caught it:** the rendered screenshot looked wrong, and decoding the API response raised.
+The UI check "canvas has opaque pixels" passed throughout — the photo is opaque everywhere, so
+that assertion could never fail. It was replaced with a real side-effect test: toggle the mask
+opacity slider and require the canvas to change (**34370 pixels recoloured**). Counting rows or
+opaque pixels proves nothing about an overlay drawn on top of a photograph.
+
+### 64.2 A mask edge may legitimately sit outside its box
+
+`crop_mask` works at **proto** granularity (104×104 for a 416 input), so after mapping to original
+pixels an edge can be up to one proto pixel — `(size/proto_h)/ratio`, **6.15 px** on a 640×426
+image — outside the detection box. A 1.5 px tolerance failed correct output. The response now
+returns `letterbox` and `proto_size` so the bound is derived, not guessed: measured worst overshoot
+**3.4 px** against a **7.2 px** bound.
+
+### 64.3 Verified
+
+offline **35/35**, live **29/29** (detect + segment), browser **13/13**, 0 kernel Oops. Detect
+p50 **699 ms**, segment ~950 ms including 6 masks. Mask mAP unchanged at drop **1.099** (§63.4).
+
+`maskgeom.py` holds the RLE and letterbox-undo code and is imported by both the board server and
+`bakeoff/score_segm.py`, so the UI and the reported mAP cannot describe different masks.

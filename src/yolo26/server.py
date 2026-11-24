@@ -37,9 +37,11 @@ from starlette.concurrency import run_in_threadpool
 HERE = Path(__file__).resolve().parent
 app = FastAPI(title="roma vision", version="0.1")
 
+from maskgeom import decode_rle, encode_rle_counts, to_original
+
 CFG = {"work": Path.home() / "vision_work", "size": 416, "die": 0,
        "manifest": "vision_manifest.txt", "head": "headw", "conf": 0.25, "iou": 0.45,
-       "timeout": 60}
+       "timeout": 60, "seg_manifest": "segm_manifest.txt", "seg_head": "segw", "seg_masks": 32}
 
 # One NPU submit at a time. The vendor runtime keeps device state in process-global statics and
 # the driver takes a cross-die lock per setDevice (HW-05); two concurrent vision_session
@@ -48,22 +50,30 @@ NPU_LOCK = threading.Lock()
 STATS = {"requests": 0, "failures": 0, "last_ms": None, "warmup_ms": None}
 
 
-def capabilities() -> dict:
+def _task_caps(manifest_key: str, head_key: str) -> dict:
     w = CFG["work"]
-    man = w / CFG["manifest"]
-    head_ok = (w / CFG["head"] / "head_weights.bin").is_file()
+    man = w / CFG[manifest_key]
+    head_ok = (w / CFG[head_key] / "head_weights.bin").is_file()
     loadables, missing = [], []
     if man.is_file():
         for line in man.read_text().splitlines():
             p = line.split()
             if len(p) >= 3 and p[0] == "out":
-                f = w / p[2]
-                (loadables if f.is_file() else missing).append(p[2])
-    ready = bool(loadables) and not missing and head_ok and man.is_file()
-    return {"ready": ready, "tasks": ["detect"] if ready else [],
+                (loadables if (w / p[2]).is_file() else missing).append(p[2])
+    return {"ready": bool(loadables) and not missing and head_ok and man.is_file(),
             "loadables": loadables, "missing_loadables": missing,
-            "head_weights": head_ok, "manifest": str(man), "img": CFG["size"],
-            "die": CFG["die"], "head_device": "cpu"}
+            "head_weights": head_ok, "manifest": str(man)}
+
+
+def capabilities() -> dict:
+    det = _task_caps("manifest", "head")
+    seg = _task_caps("seg_manifest", "seg_head")
+    tasks = ([("detect")] if det["ready"] else []) + (["segment"] if seg["ready"] else [])
+    return {"ready": bool(tasks), "tasks": tasks,
+            "loadables": det["loadables"], "missing_loadables": det["missing_loadables"],
+            "head_weights": det["head_weights"], "manifest": det["manifest"],
+            "segment": seg, "img": CFG["size"], "die": CFG["die"], "head_device": "cpu",
+            "proto_device": "cpu"}
 
 
 def letterbox(img, size, pad=114):
@@ -88,16 +98,22 @@ def models():
     return capabilities()
 
 
-def run_pipeline(x: np.ndarray, conf: float, iou: float) -> dict:
-    """Blocking NPU trunk + CPU head. Returns a result dict or an {"error", "status"} dict."""
+def run_pipeline(x: np.ndarray, conf: float, iou: float, task: str = "detect") -> dict:
+    """Blocking NPU trunk + CPU head (and CPU proto/masks for seg).
+
+    Returns a result dict or an {"error", "status"} dict.
+    """
     w = CFG["work"]
+    seg = task == "segment"
+    manifest = CFG["seg_manifest"] if seg else CFG["manifest"]
+    head = CFG["seg_head"] if seg else CFG["head"]
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
         (td / "in.bin").write_bytes(x.astype(np.float16).tobytes())
         # Rewrite only the `input` line's path token; a substring replace would also corrupt an
         # `out` loadable whose filename happens to contain "input.bin".
         lines = []
-        for line in (w / CFG["manifest"]).read_text().splitlines():
+        for line in (w / manifest).read_text().splitlines():
             p = line.split()
             if p and p[0] == "input":
                 p[1] = str(td / "in.bin")
@@ -107,9 +123,12 @@ def run_pipeline(x: np.ndarray, conf: float, iou: float) -> dict:
         mpath.write_text("\n".join(lines) + "\n")
         (td / "dumps").mkdir()
         cmd = [str(w / "vision_session"), str(mpath), "--out-dir", str(td / "dumps"),
-               "--head", str(w / CFG["head"]), "--json", str(td / "det.json"),
+               "--head", str(w / head), "--json", str(td / "det.json"),
                "--img", str(CFG["size"]), "--die", str(CFG["die"]),
                "--conf", str(conf), "--iou", str(iou)]
+        if seg:
+            # cls_sigmoid=1: the C++ computes cv3 itself and emits logits (FINDINGS §63.3).
+            cmd += ["--seg", str(CFG["seg_masks"]), "--cls-sigmoid", "1"]
         env = dict(os.environ, LD_LIBRARY_PATH=str(w))
         tq = time.time()
         with NPU_LOCK:
@@ -133,11 +152,11 @@ def run_pipeline(x: np.ndarray, conf: float, iou: float) -> dict:
     return {"detections": dets, "ms": ms, "queued_ms": queued}
 
 
-@app.post("/v1/detect")
-async def detect(request: Request, file: UploadFile = File(...)):
+async def _infer(request: Request, file: UploadFile, task: str):
     c = capabilities()
-    if not c["ready"]:
-        return JSONResponse({"error": "pipeline not ready", "capabilities": c}, status_code=503)
+    if task not in c["tasks"]:
+        return JSONResponse({"error": f"task '{task}' not available", "capabilities": c},
+                            status_code=503)
     form = await request.form()
     try:
         conf = float(form.get("conf", CFG["conf"]))
@@ -155,21 +174,41 @@ async def detect(request: Request, file: UploadFile = File(...)):
         np.transpose(cv2.cvtColor(lb, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0, (2, 0, 1))[None])
 
     STATS["requests"] += 1
-    res = await run_in_threadpool(run_pipeline, x, conf, iou)
+    res = await run_in_threadpool(run_pipeline, x, conf, iou, task)
     if "error" in res:
         STATS["failures"] += 1
         status = res.pop("status")
         return JSONResponse(res, status_code=status)
     dets = res["detections"]
+    proto_size = next((d["segmentation"]["size"] for d in dets if "segmentation" in d), None)
     for d in dets:
         bx, by, bw, bh = d["bbox"]
         d["bbox"] = [(bx - geo["pad_left"]) / geo["ratio"], (by - geo["pad_top"]) / geo["ratio"],
                      bw / geo["ratio"], bh / geo["ratio"]]
+        if "segmentation" in d:
+            # Masks arrive at proto resolution; map them to original pixels here, with the same
+            # shared geometry the offline scorer uses, so the UI and the mAP agree.
+            m = to_original(decode_rle(d["segmentation"]), geo, CFG["size"])
+            d["segmentation"] = encode_rle_counts(m)
     STATS["last_ms"] = round(res["ms"], 1)
     return {"detections": dets, "n": len(dets), "ms": round(res["ms"], 1),
-            "queued_ms": round(res["queued_ms"], 1),
+            "queued_ms": round(res["queued_ms"], 1), "task": task,
             "image": {"w": geo["orig_w"], "h": geo["orig_h"]},
-            "conf": conf, "iou": iou, "head_device": "cpu"}
+            # Geometry is returned so a client can reason about boundary precision: a mask is
+            # cropped at proto granularity, so its edge can sit up to one proto pixel outside the
+            # box, which is (size/proto_h)/ratio original pixels.
+            "letterbox": geo, "proto_size": proto_size,
+            "conf": conf, "iou": iou, "head_device": "cpu", "proto_device": "cpu"}
+
+
+@app.post("/v1/detect")
+async def detect(request: Request, file: UploadFile = File(...)):
+    return await _infer(request, file, "detect")
+
+
+@app.post("/v1/segment")
+async def segment(request: Request, file: UploadFile = File(...)):
+    return await _infer(request, file, "segment")
 
 
 @app.get("/v1/samples")
@@ -234,9 +273,12 @@ def main() -> int:
     p.add_argument("--timeout", type=float, default=CFG["timeout"],
                    help="per-inference subprocess timeout in seconds")
     p.add_argument("--no-warmup", action="store_true")
+    p.add_argument("--seg-manifest", default=CFG["seg_manifest"])
+    p.add_argument("--seg-head", default=CFG["seg_head"])
     a = p.parse_args()
     CFG.update(work=a.work_dir.expanduser(), manifest=a.manifest, head=a.head,
-               size=a.size, die=a.die, timeout=a.timeout)
+               size=a.size, die=a.die, timeout=a.timeout,
+               seg_manifest=a.seg_manifest, seg_head=a.seg_head)
     import uvicorn
     print("capabilities:", json.dumps(capabilities()), flush=True)
     if not a.no_warmup:

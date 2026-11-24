@@ -51,9 +51,10 @@ def multipart(fields: dict, filename: str, blob: bytes) -> tuple[bytes, str]:
     return b"".join(out), f"multipart/form-data; boundary={b}"
 
 
-def post_detect(base: str, blob: bytes, conf=0.25, iou=0.45, name="t.jpg"):
+def post_detect(base: str, blob: bytes, conf=0.25, iou=0.45, name="t.jpg",
+                endpoint="/v1/detect"):
     body, ct = multipart({"conf": str(conf), "iou": str(iou)}, name, blob)
-    req = urllib.request.Request(base + "/v1/detect", data=body,
+    req = urllib.request.Request(base + endpoint, data=body,
                                 headers={"Content-Type": ct}, method="POST")
     t0 = time.time()
     try:
@@ -86,6 +87,25 @@ def offline() -> int:
         check(f"content fits {h}x{w}",
               g["pad_left"] * 2 + int(round(w * g["ratio"])) <= 416 and
               g["pad_top"] * 2 + int(round(h * g["ratio"])) <= 417)
+
+    print("offline: mask RLE round-trip")
+    from maskgeom import decode_rle, encode_rle_counts, to_original
+    rng = np.random.default_rng(7)
+    for (h, w) in [(104, 104), (426, 640), (7, 11)]:
+        for name, m in [("zeros", np.zeros((h, w), np.uint8)),
+                        ("ones", np.ones((h, w), np.uint8)),
+                        ("starts-one", np.pad(np.zeros((h - 1, w), np.uint8),
+                                              ((1, 0), (0, 0)), constant_values=1)),
+                        ("random", (rng.random((h, w)) > 0.7).astype(np.uint8))]:
+            enc = encode_rle_counts(m)
+            back = decode_rle(enc)
+            check(f"RLE {h}x{w} {name}", np.array_equal(back, m),
+                  f"sum(counts)={sum(enc['counts'])} of {h*w}")
+    # A mask must survive the letterbox undo without changing its pixel count wildly, and an
+    # all-zero mask must stay all-zero (a shifted encoding shows up here as stray pixels).
+    geo = {"ratio": 0.65, "pad_left": 0, "pad_top": 69, "orig_w": 640, "orig_h": 426}
+    z = to_original(np.zeros((104, 104), np.uint8), geo, 416)
+    check("empty mask stays empty through letterbox undo", z.sum() == 0 and z.shape == (426, 640))
 
     print("offline: capability gating")
     import tempfile
@@ -166,6 +186,39 @@ def live(base: str, image: Path, n: int) -> int:
     check("conf=0 -> 400", st5 == 400, f"got {st5}")
     st6, _, _ = post_detect(base, blob, conf="abc")
     check("conf=abc -> 400", st6 == 400, f"got {st6}")
+
+    st_m, mjson = get(base, "/v1/models")
+    if "segment" in mjson["tasks"]:
+        print("live: segment")
+        sts, js, _ = post_detect(base, blob, endpoint="/v1/segment")
+        check("segment 200", sts == 200, json.dumps(js)[:200] if sts != 200 else "")
+        if sts == 200:
+            sd = js["detections"]
+            check("segment returns masks", all("segmentation" in d for d in sd), f"n={len(sd)}")
+            from maskgeom import decode_rle
+            Wj, Hj = js["image"]["w"], js["image"]["h"]
+            # crop_mask works at proto granularity, so an edge may sit up to one proto pixel
+            # outside the box. In original pixels that is (size/proto_h)/ratio -- ~6 px here,
+            # not 1. A tighter bound would fail correct output.
+            ph = js["proto_size"][0]
+            slack = (mjson["img"] / ph) / js["letterbox"]["ratio"] + 1.0
+            ok_size, ok_crop, worst = True, True, 0.0
+            for d in sd:
+                m = decode_rle(d["segmentation"])      # raises if the encoding is short
+                ok_size &= m.shape == (Hj, Wj)
+                ys, xs = np.nonzero(m)
+                if not len(xs):
+                    continue
+                bx, by, bw, bh = d["bbox"]
+                over = max(bx - xs.min(), xs.max() - (bx + bw),
+                           by - ys.min(), ys.max() - (by + bh), 0.0)
+                worst = max(worst, over)
+                ok_crop &= over <= slack
+            check("masks at original image size", ok_size)
+            check("masks stay inside their boxes", ok_crop,
+                  f"worst overshoot {worst:.1f}px, bound {slack:.1f}px (one proto pixel)")
+    else:
+        print("live: segment skipped (not advertised)")
 
     print(f"live: {n} sequential runs for latency")
     lat, counts = [], set()

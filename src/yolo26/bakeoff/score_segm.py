@@ -22,52 +22,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
 
-
-def decode_rle(seg: dict) -> np.ndarray:
-    h, w = seg["size"]
-    counts = seg["counts"]
-    flat = np.zeros(h * w, dtype=np.uint8)
-    pos, val = 0, 0
-    for c in counts:
-        flat[pos:pos + c] = val
-        pos += c
-        val ^= 1
-    if pos != h * w:
-        raise ValueError(f"RLE covers {pos} of {h*w} pixels")
-    return flat.reshape((h, w), order="F")
-
-
-def to_original(mask: np.ndarray, geo: dict, size: int) -> np.ndarray:
-    """Undo letterbox on a proto-resolution mask, in one resampling step."""
-    import cv2
-    ph, pw = mask.shape
-    s = size / ph                                   # network pixels per proto pixel
-    x0 = geo["pad_left"] / s
-    y0 = geo["pad_top"] / s
-    x1 = (geo["pad_left"] + round(geo["orig_w"] * geo["ratio"])) / s
-    y1 = (geo["pad_top"] + round(geo["orig_h"] * geo["ratio"])) / s
-    ix0, iy0 = int(np.floor(x0)), int(np.floor(y0))
-    ix1, iy1 = int(np.ceil(x1)), int(np.ceil(y1))
-    crop = mask[iy0:iy1, ix0:ix1]
-    if crop.size == 0:
-        return np.zeros((geo["orig_h"], geo["orig_w"]), dtype=np.uint8)
-    # Shift by the fractional part so the crop boundary is not rounded twice.
-    M = np.float32([[1, 0, -(x0 - ix0)], [0, 1, -(y0 - iy0)]])
-    shifted = cv2.warpAffine(crop.astype(np.float32), M, (crop.shape[1], crop.shape[0]),
-                             flags=cv2.INTER_NEAREST, borderValue=0)
-    out = cv2.resize(shifted, (geo["orig_w"], geo["orig_h"]), interpolation=cv2.INTER_NEAREST)
-    return (out > 0.5).astype(np.uint8)
-
-
-def encode_rle(mask: np.ndarray) -> dict:
-    flat = mask.flatten(order="F")
-    idx = np.flatnonzero(np.diff(np.concatenate(([0], flat, [0]))))
-    counts = np.diff(idx).tolist()
-    return {"size": [mask.shape[0], mask.shape[1]], "counts": counts}
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from maskgeom import decode_rle, to_original   # noqa: E402  (shared with the board server)
 
 
 def iou(a: np.ndarray, b: np.ndarray) -> float:

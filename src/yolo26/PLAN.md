@@ -559,7 +559,9 @@ Evidence in FINDINGS §62 and `src/yolo26/README.md`.
             `503` not ready, `504` inference timeout (the driver-wedge signature)
       - [x] One NPU submit at a time (`NPU_LOCK`, HW-05), blocking work in a threadpool so
             `/healthz` stays responsive; startup warmup pays the cold-start cost
-      - [ ] `POST /v1/segment`, `POST /v1/infer` with a `task` field — blocked on Phase G
+      - [x] `POST /v1/segment` — detections plus per-instance RLE masks at original image size,
+            with `letterbox`/`proto_size` so boundary precision is derivable
+      - [ ] `POST /v1/infer` with a `task` field (the two explicit endpoints cover the need)
       - [ ] video `GET /v1/stream/{id}` MJPEG
       - [ ] per-stage telemetry `n_submits`/`ms_npu`/`ms_dsp`/`ms_readback`/`ms_post`. Today the
             response carries `ms` (inference) and `queued_ms` (lock wait) only; the finer split
@@ -569,9 +571,10 @@ Evidence in FINDINGS §62 and `src/yolo26/README.md`.
       - [x] *Load sample* button so the flow can be exercised without hunting for an image
       - [x] confidence / IoU sliders, detection table, raw-JSON panel, timing panel naming both
             devices (trunk NPU die N · head CPU)
-      - [x] **capability-gated**: Segment is shown disabled with a *not ready* badge rather than
-            advertised; the banner reports missing loadables
-      - [ ] mask overlays + opacity slider, variant selector — blocked on Phase G / second variant
+      - [x] **capability-gated**: tasks come from `/v1/models`; Segment is disabled with a
+            *not ready* badge when its loadables/weights are absent
+      - [x] mask overlays with per-class colours and an opacity slider
+      - [ ] variant selector — needs a second compiled variant
       - [ ] side-by-side golden-vs-NPU mode with per-output cosine
       - [ ] camera/RTSP live view
 - [ ] **CLI** `yolo26_app --image/--video/--camera`. `vision_session --head --json` already covers
@@ -581,10 +584,12 @@ Evidence in FINDINGS §62 and `src/yolo26/README.md`.
 - [x] Tests: `test_server.py --offline` (letterbox round-trip + capability gating, no NPU) **and a
       live `roma` suite** (determinism, conf monotonicity, box scale/bounds, error codes, traversal,
       latency spread, 4-way concurrency), plus `ui_smoke.mjs` driving a real Chromium over CDP.
-      - [ ] segment/mask correctness, MJPEG abort — deferred with the features
-- **Gate (detection scope) — MET**: offline 22/22, live 25/25, browser 7/7 on `roma`; unsupported
-      task rejected cleanly; 4 concurrent requests serialized with identical results and no Oops.
-      Full gate still owes the segment task and two concurrent streams.
+      - [x] segment/mask correctness: RLE round-trip (incl. all-zero/all-one/starts-one masks),
+            masks at original size, mask-in-box within a derived one-proto-pixel bound
+      - [ ] MJPEG abort — deferred with the feature
+- **Gate (detect + segment) — MET**: offline 35/35, live 29/29, browser 13/13 on `roma`;
+      unsupported task rejected cleanly; 4 concurrent requests serialized with identical results;
+      0 kernel Oops. Still owes video/camera and two concurrent streams.
 
 ---
 

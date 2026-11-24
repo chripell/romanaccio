@@ -155,6 +155,49 @@ try {
   writeFileSync(OUT, Buffer.from(shot.data, 'base64'));
   console.log(`  [out] ${OUT}`);
   console.log(`  rows: ${JSON.stringify(rows)}`);
+
+  // Segment pass, only if the board advertises it.
+  const tasks = await cdp.eval(`fetch('/v1/models').then(r=>r.json()).then(j=>j.tasks)`);
+  if (tasks.includes('segment')) {
+    console.log('segment pass:');
+    await cdp.eval(`(() => {
+      const el = document.querySelector('input[name=task][value=segment]');
+      el.checked = true; el.dispatchEvent(new Event('change'));
+    })()`);
+    check('segment radio enabled', await cdp.eval(
+      `!document.querySelector('input[name=task][value=segment]').disabled`));
+    check('mask opacity control shown', await cdp.eval(`!document.getElementById('maskRow').hidden`));
+    await cdp.eval(`document.getElementById('run').click()`);
+    await waitFor(cdp, `document.getElementById('status').textContent.includes('masks')`,
+      'segmentation', deadline);
+    const st = await cdp.eval(`document.getElementById('status').textContent`);
+    check('segment run reports masks', /done — \d+ detections, \d+ masks/.test(st), st);
+    const t2 = await cdp.eval(`document.getElementById('timing').textContent`);
+    check('timing names the CPU proto', /proto CPU/.test(t2), t2.trim());
+    // Counting opaque pixels proves nothing here -- the photo is opaque everywhere. Toggle the
+    // opacity slider and require the canvas to actually change, which only happens if masks drew.
+    const changed = await cdp.eval(`(() => {
+      const c = document.getElementById('cv'), g = c.getContext('2d');
+      const op = document.getElementById('opacity');
+      const grab = () => g.getImageData(0,0,c.width,c.height).data;
+      op.value = '0'; op.dispatchEvent(new Event('input'));
+      const a = grab();
+      op.value = '0.45'; op.dispatchEvent(new Event('input'));
+      const b = grab();
+      let n = 0;
+      for (let i = 0; i < a.length; i += 4)
+        if (a[i] !== b[i] || a[i+1] !== b[i+1] || a[i+2] !== b[i+2]) n++;
+      return n;
+    })()`);
+    check('mask overlay changes the canvas', changed > 1000, `${changed} pixels recoloured`);
+    const segOut = OUT.replace(/\.png$/, '_segment.png');
+    const shot2 = await cdp.send('Page.captureScreenshot', { format: 'png' });
+    writeFileSync(segOut, Buffer.from(shot2.data, 'base64'));
+    console.log(`  [out] ${segOut}`);
+  } else {
+    console.log('segment pass skipped: board does not advertise the task');
+  }
+  check('no page errors (both passes)', cdp.errors.length === 0, cdp.errors.join(' | '));
 } catch (e) {
   fails.push(String(e.message || e));
   console.error('ERROR:', e.message || e);

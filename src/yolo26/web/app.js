@@ -22,9 +22,15 @@ async function loadCaps() {
   try {
     const c = await (await fetch('/v1/models')).json();
     ready = !!c.ready;
+    const tasks = c.tasks || [];
+    const segOK = tasks.includes('segment');
+    const segInput = document.querySelector('input[name=task][value=segment]');
+    segInput.disabled = !segOK;
+    $('lSegment').classList.toggle('off', !segOK);
+    $('segBadge').hidden = segOK;
     const bits = [`<span class="${ready ? 'ok' : 'bad'}">${ready ? 'READY' : 'NOT READY'}</span>`,
       `img ${c.img}`, `die ${c.die}`, `head: ${c.head_device}`,
-      `${(c.loadables || []).length} loadables`];
+      `${(c.loadables || []).length} loadables`, `tasks: ${tasks.join('/') || 'none'}`];
     if ((c.missing_loadables || []).length) bits.push(`missing: ${c.missing_loadables.join(', ')}`);
     if (!c.head_weights) bits.push('head weights missing');
     $('caps').innerHTML = bits.join(' · ');
@@ -53,10 +59,56 @@ function setFile(f) {
   im.src = url;
 }
 
+// Masks arrive as uncompressed RLE at ORIGINAL image size, column-major, first run = zeros.
+function decodeRLE(seg) {
+  const [h, w] = seg.size;
+  const out = new Uint8Array(h * w);
+  let pos = 0, val = 0;
+  for (const c of seg.counts) { out.fill(val, pos, pos + c); pos += c; val ^= 1; }
+  return { h, w, data: out };
+}
+
+function drawMasks(dets) {
+  const alpha = parseFloat($('opacity').value);
+  if (alpha <= 0) return;
+  const W = cv.width, H = cv.height;
+  const layer = ctx.createImageData(W, H);
+  const px = layer.data;
+  for (const d of dets) {
+    if (!d.segmentation) continue;
+    const m = decodeRLE(d.segmentation);
+    if (m.w !== W || m.h !== H) continue;
+    const col = hue(d.category_id).match(/\d+/g);
+    const [r, g, b] = hslToRgb(+col[0], +col[1] / 100, +col[2] / 100);
+    for (let y = 0; y < H; ++y) {
+      for (let x = 0; x < W; ++x) {
+        if (!m.data[y + x * H]) continue;          // column-major
+        const o = (y * W + x) * 4;
+        px[o] = r; px[o + 1] = g; px[o + 2] = b; px[o + 3] = 255;
+      }
+    }
+  }
+  const tmp = document.createElement('canvas');
+  tmp.width = W; tmp.height = H;
+  tmp.getContext('2d').putImageData(layer, 0, 0);
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.drawImage(tmp, 0, 0);
+  ctx.restore();
+}
+
+function hslToRgb(h, s, l) {
+  const k = (n) => (n + h / 30) % 12;
+  const a = s * Math.min(l, 1 - l);
+  const f = (n) => l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
+  return [Math.round(255 * f(0)), Math.round(255 * f(8)), Math.round(255 * f(4))];
+}
+
 function draw() {
   if (!img) return;
   ctx.clearRect(0, 0, cv.width, cv.height);
   ctx.drawImage(img, 0, 0);
+  drawMasks(lastDets);
   const s = Math.max(1, cv.width / 700);
   ctx.lineWidth = 2 * s;
   ctx.font = `${12 * s}px ui-monospace, monospace`;
@@ -97,13 +149,14 @@ async function run() {
   $('run').disabled = true;
   $('status').className = 'status';
   $('status').textContent = 'running on the NPU…';
+  const task = document.querySelector('input[name=task]:checked').value;
   const fd = new FormData();
   fd.append('file', file);
   fd.append('conf', $('conf').value);
   fd.append('iou', $('iou').value);
   const t0 = performance.now();
   try {
-    const r = await fetch('/v1/detect', { method: 'POST', body: fd });
+    const r = await fetch('/v1/' + task, { method: 'POST', body: fd });
     const j = await r.json();
     $('raw').textContent = JSON.stringify(j, null, 2);
     if (!r.ok) {
@@ -115,10 +168,12 @@ async function run() {
     lastDets = j.detections;
     draw(); table(lastDets);
     const wall = performance.now() - t0;
+    const nm = lastDets.filter((d) => d.segmentation).length;
     $('timing').innerHTML = `board pipeline <b>${j.ms} ms</b> · round trip ` +
       `<b>${wall.toFixed(0)} ms</b> · <b>${j.n}</b> detections · ` +
-      `trunk <b>NPU die ${$('caps').textContent.match(/die (\d)/)?.[1] ?? '?'}</b> · head <b>CPU</b>`;
-    $('status').textContent = `done — ${j.n} detections`;
+      `trunk <b>NPU die ${$('caps').textContent.match(/die (\d)/)?.[1] ?? '?'}</b> · head <b>CPU</b>` +
+      (nm ? ` · <b>${nm}</b> masks · proto <b>CPU</b>` : '');
+    $('status').textContent = `done — ${j.n} detections` + (nm ? `, ${nm} masks` : '');
   } catch (e) {
     $('status').className = 'status err';
     $('status').textContent = String(e);
@@ -143,8 +198,17 @@ async function loadSample() {
 $('sample').addEventListener('click', loadSample);
 $('file').addEventListener('change', (e) => setFile(e.target.files[0]));
 $('run').addEventListener('click', run);
-['conf', 'iou'].forEach((k) => {
+['conf', 'iou', 'opacity'].forEach((k) => {
   $(k).addEventListener('input', () => { $(k + 'v').textContent = $(k).value; });
+});
+$('opacity').addEventListener('input', draw);
+document.querySelectorAll('input[name=task]').forEach((el) => {
+  el.addEventListener('change', () => {
+    $('maskRow').hidden = el.value !== 'segment';
+    lastDets = []; draw(); table([]);
+    $('timing').textContent = '';
+    $('status').textContent = 'task changed — run again';
+  });
 });
 const drop = $('drop');
 ['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => {
