@@ -3621,3 +3621,43 @@ compiler/hardware configuration question (CACC partial-sum handling in the FP16 
 layout question. Next: compare the CACC/`psum` fields in the compiled `op_list` between the
 1-term loadable (exact) and the 2-term loadable (wrong) — same geometry, so any difference is the
 configuration that changes accumulation.
+
+### 55.11 Exact integer-tag proof: the second weight reads the wrong input channel
+
+Command streams are **byte-identical** between the exact 1-term loadable and the wrong 2-term one
+(`kmd/umd` `op_list`, `surf_list`, `dep_graph`, `config_list`, `lut_list`, `addr0` all 0 differing
+bytes); the lowered `EHLOLastMlir.mlir` is also identical. Only the weight blob differs, and the
+weights are stored faithfully (nonzero counts 4/8/8 match ONNX, sorted multisets equal). So this is
+**not** a configuration or weight-loss difference.
+
+**Decisive test — channel-tagged input** (every element of channel c equals c, exact in FP16, so
+spatial mixing is invisible and the expected output is a known constant per channel):
+
+| loadable | expected out[c] | measured out[c] |
+| :--- | :--- | :--- |
+| `two_center` (w[c,c,1,1]=1) | 0,1,2,3 | **0,1,2,3** ✓ |
+| `two_chans` (w[c,c,1,1]=1 and w[c,(c+1)%4,1,1]=1) | 1,3,5,3 | **0,2,4,6** ✗ |
+
+`0,2,4,6` is exactly **2·c** — both weights read input channel **c**. The second weight's
+input-channel index is not honoured. Each output channel is a single unique value (n=1), so this is
+not noise or a layout artifact; it is an exact integer result.
+
+This explains the earlier least-squares fit (α≈2 on the own channel, β≈0 on the second) and the
+inflated RMS.
+
+**But the naive generalisation does NOT hold for dense weights.** "Sum all weights over ci, then
+apply depthwise to channel c" scores only **0.0154** (dense), −0.0752 (dci64), 0.1618 (dci4), and
+combining it with kernel transforms gives 0.0145–0.0176. So the collapse seen with two terms is not
+the whole story for many terms.
+
+Also falsified this round: co/ci-transposed weights recompiled (0.6517, and degenerate for this
+cyclic pattern); cross-submit accumulation (means identical at 1/2/3 iterations, so the NPU does not
+accumulate into the output buffer across submits); interleave-scale spatial shifts (±4/±8/±13/±52,
+no improvement).
+
+**Objective still NOT met.** Best real-model tensor remains P3 at cosine 0.99821 (distance 0.0018,
+passes the 0.01 gate); P4/P5 and all dense convs fail. The fault is now proven to involve the
+**input-channel index of individual weights**, established with exact integer tags rather than
+statistical fitting. Next: repeat the channel-tag test with C=8/16/64 and with the second weight on
+a *non-adjacent* channel, to map which ci indices are honoured — that turns "wrong channel" into an
+address formula.
