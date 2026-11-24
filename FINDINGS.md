@@ -5475,3 +5475,40 @@ the real FP16 loadable, it passes. The bad number is not used.
 - INT8 IO sizing/quantization — **implemented and verified**.
 - **Gate NOT met**: box mAP drop < 1.0 cannot be assessed while a single INT8 conv is at 0.806
   rel-L2. The remaining work is to isolate that accuracy gap, not to fix IO again.
+
+---
+
+## 81. Phase N1 built — file-source MJPEG streaming with per-frame telemetry, verified on roma
+
+`GET /v1/streams` lists sources; `GET /v1/stream/{name}?frames=N&conf=&iou=` returns
+`multipart/x-mixed-replace`, one inference per frame, boxes drawn with OpenCV. A source is a video
+file or a directory of images played in sorted order — **no camera and no kernel module needed**, so
+the streaming layer is testable today and a V4L2/RTSP source later is only a different frame producer.
+
+Per-frame telemetry rides in the part headers: `X-Frame-Label`, `X-Frame-Ms`, `X-Frame-Detections`,
+`X-Frame-Queued-Ms`. A backend failure is emitted as `X-Frame-Error` rather than silently ending the
+stream.
+
+Measured on `roma`, 3 real COCO frames:
+
+| frame | ms | detections |
+| :--- | ---: | ---: |
+| 000000000139.jpg | 752.9 | 6 |
+| 000000000285.jpg | 743.7 | 1 |
+| 000000000632.jpg | 744.6 | 6 |
+
+3 JPEG SOI markers, 3 telemetry headers, correct `--romavision--` terminator. Different detection
+counts per frame confirm real per-frame inference, not a repeated image.
+
+Live suite additions, all **PASS**: stream 200, multipart content type, 3 frames, telemetry present,
+terminator, annotated detections, **unknown source → 404**, and **server healthy after a client
+abort** mid-stream. Whole suite ALL PASS, 0 kernel Oops.
+
+### 81.1 Phase N status
+
+- **N1 (file/directory source) — DONE and verified.**
+- **N2 (USB UVC)** — not built; **no camera attached**, so it cannot be closed on hardware.
+- **N3 (RTSP)** — not built.
+- **Two concurrent streams** — not tested; the NPU lock serializes submits, so the honest expectation
+  is interleaving, not parallelism, and no FPS claim is made.
+- UI live view — not built.

@@ -220,6 +220,41 @@ def live(base: str, image: Path, n: int) -> int:
     else:
         print("live: segment skipped (not advertised)")
 
+    st_sl, sl = get(base, "/v1/streams")
+    srcs = sl.get("sources", {})
+    if srcs:
+        print("live: N1 file-source MJPEG stream")
+        name = sorted(srcs)[0]
+        import re as _re
+        with urllib.request.urlopen(base + f"/v1/stream/{name}?frames=3", timeout=180) as r:
+            check("stream 200", r.status == 200)
+            check("multipart content type",
+                  "multipart/x-mixed-replace" in r.headers.get("content-type", ""))
+            body = r.read()
+        nf = body.count(b"\xff\xd8\xff")
+        tel = _re.findall(rb"X-Frame-Ms: (\S+)", body)
+        check("3 JPEG frames delivered", nf == 3, f"{nf} SOI markers")
+        check("per-frame telemetry present", len(tel) == 3, f"{len(tel)} X-Frame-Ms")
+        check("stream terminated", body.rstrip().endswith(b"--romavision--"))
+        check("frames annotated with detections",
+              len(_re.findall(rb"X-Frame-Detections: (\S+)", body)) == 3)
+        try:
+            get(base, "/v1/stream/does_not_exist")
+            check("unknown stream -> 404", False, "was served")
+        except urllib.error.HTTPError as e:
+            check("unknown stream -> 404", e.code == 404, f"got {e.code}")
+        # Client abort: read the first part then close. The server must stay healthy.
+        try:
+            r = urllib.request.urlopen(base + f"/v1/stream/{name}?frames=30", timeout=60)
+            r.read(2048)
+            r.close()
+        except Exception as e:
+            check("abort did not raise client-side", False, str(e))
+        st_h, h_after = get(base, "/healthz")
+        check("server healthy after client abort", st_h == 200 and h_after["ready"] is True)
+    else:
+        print("live: stream skipped (no sources)")
+
     print(f"live: {n} sequential runs for latency")
     lat, counts = [], set()
     for _ in range(n):

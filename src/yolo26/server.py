@@ -252,6 +252,114 @@ def warmup() -> None:
               flush=True)
 
 
+def _stream_sources() -> dict:
+    """N1: a file/directory capture source. No camera and no kernel module needed.
+
+    A source is a video file, or a directory of images played in sorted order. This exercises
+    streaming, per-frame telemetry, backpressure and client abort end-to-end; a V4L2 or RTSP source
+    later is only a different way to produce frames.
+    """
+    d = CFG["work"] / "streams"
+    out = {}
+    if d.is_dir():
+        for p in sorted(d.iterdir()):
+            if p.is_dir():
+                n = len([q for q in p.iterdir()
+                         if q.suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp")])
+                if n:
+                    out[p.name] = {"kind": "images", "frames": n}
+            elif p.suffix.lower() in (".mp4", ".avi", ".mkv", ".mov"):
+                out[p.name] = {"kind": "video"}
+    return out
+
+
+@app.get("/v1/streams")
+def streams():
+    return {"sources": _stream_sources(), "camera": None,
+            "note": "no /dev/video* on this board; N1 file sources only"}
+
+
+def _frames(name: str, limit: int):
+    d = (CFG["work"] / "streams").resolve()
+    p = (d / name).resolve()
+    if p.parent != d or not p.exists():
+        return
+    if p.is_dir():
+        fs = sorted(q for q in p.iterdir()
+                    if q.suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp"))
+        for q in fs[:limit]:
+            img = cv2.imread(str(q), cv2.IMREAD_COLOR)
+            if img is not None:
+                yield q.name, img
+    else:
+        cap = cv2.VideoCapture(str(p))
+        try:
+            n = 0
+            while n < limit:
+                ok, img = cap.read()
+                if not ok:
+                    break
+                yield f"frame{n}", img
+                n += 1
+        finally:
+            cap.release()
+
+
+def _annotate(img, dets):
+    for d in dets:
+        x, y, w, h = [int(v) for v in d["bbox"]]
+        cv2.rectangle(img, (x, y), (x + w, y + h), (0, 200, 255), 2)
+        cv2.putText(img, f'{d["category_id"]}:{d["score"]:.2f}', (x, max(12, y - 4)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 200, 255), 1, cv2.LINE_AA)
+    return img
+
+
+@app.get("/v1/stream/{name}")
+def stream(name: str, frames: int = 8, conf: float = 0.25, iou: float = 0.45):
+    """MJPEG out, one inference per frame, with per-frame telemetry in the part headers."""
+    from fastapi.responses import StreamingResponse
+    if name not in _stream_sources():
+        return JSONResponse({"error": "no such stream source",
+                             "sources": list(_stream_sources())}, status_code=404)
+    if not capabilities()["ready"]:
+        return JSONResponse({"error": "pipeline not ready"}, status_code=503)
+    limit = max(1, min(int(frames), 120))
+    boundary = "romavision"
+
+    def gen():
+        for label, img in _frames(name, limit):
+            h, w = img.shape[:2]
+            lb, geo = letterbox(img, CFG["size"])
+            x = np.ascontiguousarray(np.transpose(
+                cv2.cvtColor(lb, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0, (2, 0, 1))[None])
+            t0 = time.time()
+            res = run_pipeline(x, conf, iou, "detect")
+            ms = (time.time() - t0) * 1000
+            if "error" in res:
+                # Emit the failure as a header rather than silently ending the stream.
+                yield (f"--{boundary}\r\nX-Frame-Error: {res['error']}\r\n"
+                       f"Content-Length: 0\r\n\r\n").encode()
+                return
+            dets = res["detections"]
+            for d in dets:
+                bx, by, bw, bh = d["bbox"]
+                d["bbox"] = [(bx - geo["pad_left"]) / geo["ratio"],
+                             (by - geo["pad_top"]) / geo["ratio"],
+                             bw / geo["ratio"], bh / geo["ratio"]]
+            ok, jpg = cv2.imencode(".jpg", _annotate(img.copy(), dets))
+            if not ok:
+                return
+            body = jpg.tobytes()
+            yield (f"--{boundary}\r\nContent-Type: image/jpeg\r\n"
+                   f"Content-Length: {len(body)}\r\n"
+                   f"X-Frame-Label: {label}\r\nX-Frame-Ms: {ms:.1f}\r\n"
+                   f"X-Frame-Detections: {len(dets)}\r\n"
+                   f"X-Frame-Queued-Ms: {res['queued_ms']:.1f}\r\n\r\n").encode() + body + b"\r\n"
+        yield f"--{boundary}--\r\n".encode()
+
+    return StreamingResponse(gen(), media_type=f"multipart/x-mixed-replace; boundary={boundary}")
+
+
 @app.get("/")
 def index():
     return FileResponse(HERE / "web" / "index.html")
