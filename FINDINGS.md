@@ -3734,3 +3734,9 @@ All **far inside the 0.01 gate**, versus 0.17–0.44 before. Reproduce with
 A ∈ {4,8,16,32,64,128,256} gives P3 0.99821 (A=16, passes), P4 0.62366, P5 0.04409. So the trunk's
 internal multi-layer path is a separate remaining problem; the single-conv input convention is now
 solved and verified.
+
+**Fresh independent verification** (new submit, new dump, re-scored): dense 64→64 with atom-4 input
+and NCHW output gives **cosine 0.9999999195, distance 8.054e-08 — PASS** against the ≤0.01 gate,
+output finite and non-degenerate. Also re-checked the 3-output trunk with `PROBE_DUMP_FULL=1`:
+last non-zero byte equals nominal for all three surfaces (346112 / 173056 / 86528), so the trunk
+dumps are complete and its P4/P5 failure is **not** a truncated read.
