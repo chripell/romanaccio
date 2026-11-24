@@ -4425,3 +4425,32 @@ entirely. Mask assembly also stays on the host, consistent with the CPU-head dec
 **Note on my own check**: `dmesg | grep -ciE "oops|BUG:"` returned 1 after reboot, which was
 `ramoops@fff00000` — a reserved-memory node name, not a fault. Use `Oops:` / `kernel BUG` rather than
 a bare `oops` substring.
+
+### 61.1 The deconv identity works; the proto's convs fail on the NPU for the same open reason as the head
+
+**The learned deconv is not a resize.** Inspected its weights: 64→64, k2 s2 p0, **8,410 distinct
+values** plus a 64-way bias. The earlier suggestion of a "cheap host nearest upsample" was therefore
+wrong and is withdrawn.
+
+**Exact identity implemented** (`deconv_to_convshuffle.py`): for k=2, s=2, p=0, group/dilation 1,
+`ConvTranspose ≡ Conv1x1(Cin → 4·Cout) + PixelShuffle(2)`, with
+`W1[co*4+kh*2+kw, ci] = Wt[ci, co, kh, kw]` and `b1[co*4+kh*2+kw] = b[co]`. That puts the arithmetic
+in an NPU-friendly 1×1 conv and leaves only a memory reorder on the host. ONNX ConvTranspose weights
+are `[Cin, Cout, kH, kW]`; transposing that the wrong way is silent, so the mapping is asserted.
+
+**Identity verified on the host**: `proto_a → proto_b → shuffle → proto_c` vs the whole proto, both
+under ORT: **cosine 0.9999980, max_abs 0.0019** (FP16 rounding at the intermediate saves). All three
+parts compile for the NPU, exit 0, `has no graph` = 0.
+
+**But `proto_a` on silicon FAILS: cosine 0.42705.** `proto_a` is just `cv1` — a 3×3 conv + SiLU with
+real weights, i.e. exactly the class of subgraph that fails in the head branches (§58.4) and whose
+diagnosis was **retracted** (§59). So this is the *same open problem*, not a new one, and not a
+ConvTranspose problem.
+
+**Resolution consistent with the standing decision**: the head is on the CPU (user, 2026-11-24);
+the proto is the same kind of subgraph and fails the same way, so **the proto belongs on the CPU too**.
+The seg **trunk** stays on the NPU — it passes at 1.58e-03 / 2.96e-03 / 4.86e-03.
+
+**Not yet done**: the CPU proto (3 convs + the deconv) and mask assembly are not implemented, and mask
+mAP is unmeasured. Phase G is therefore **partial**: trunk verified on silicon, proto placement
+decided, host implementation outstanding. No segmentation accuracy claim is made.
