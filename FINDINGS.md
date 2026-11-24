@@ -4047,3 +4047,19 @@ and restore is exact, with the output-priming discipline in place.
 **Consequence for the runtime**: any session that re-submits into the same output buffers must
 re-prime and flush them each time. Reusing a buffer without priming is not safe even when the
 tensor itself is fully overwritten.
+
+### 57.2 Soak and kernel health — clean
+
+`--iters 200` (600 submits across the three loadables) plus the full integrity gate, one process:
+
+- all three outputs still PASS (1.7855e-03 / 4.3768e-03 / 9.9986e-03)
+- DETERMINISM / SENSITIVITY / RESTORE all OK
+- wall time **2.27 s** total for 600 submits + 3 integrity passes
+- `dmesg`: **0** Oops/BUG/"Unable to handle", **0** `[NPU][DRIVER][ERROR]` lines
+- no residual processes after exit
+
+**Not done, stated plainly**: the plan's **HW-01 sweep** (`stress_hw01_probe` over the vision conv
+geometries, both dies, ≥16 seeds at 1.50 GHz) has **not** been run — no such probe exists in this
+tree (`find src -name '*hw01*'` is empty), so it must be written before that gate can be claimed.
+HW-01 immunity is per-geometry and does not transfer from the LFM3/LFM2.5 sweeps, and vision convs
+have never been swept. Also still single-die (Die 0); the dual-die half of Phase D/E is untouched.
