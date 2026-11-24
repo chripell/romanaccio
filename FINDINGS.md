@@ -3956,3 +3956,27 @@ the working set resident for the session's lifetime — consistent with the exis
 Phase C's engine skeleton is in place and verified on silicon. Still open in C: the host detection
 head (the compiled graphs stop at feature maps), and wiring this through the `es_model_*` C ABI
 rather than a standalone tool. P5 remains marginal at 9.9986e-03 against a 1e-02 gate.
+
+### 56.3 End-to-end verified: NPU trunk + host head matches the FP32 full model
+
+`bakeoff/extract_head.py` lifts the Detect head into a standalone graph whose inputs are the NPU's
+three feature maps (three dynamic inputs are fine under onnxruntime on the host, unlike EsAAC).
+66 head nodes, output `[1,84,3549]` — 3549 = 52²+26²+13², correct for 416 input.
+
+Two comparisons, same image, CPU EP single-threaded:
+
+| path | cosine vs `full_model(image)` | distance |
+| :--- | ---: | ---: |
+| `head(golden FP32 feature maps)` — proves the split is sound | **0.9999999870** | 1.3e-08 |
+| **`head(NPU feature maps)`** — the real pipeline | **0.9999185845** | **8.14e-05** |
+
+So the **complete detection pipeline — NPU backbone/neck across three single-output loadables, then
+the host head — reproduces the FP32 full model to 8.1e-05**, far inside the 0.01 gate. The
+feature-map errors (1.8e-03 / 4.4e-03 / 1.0e-02) do not amplify through the head; they partly cancel.
+
+This is the first end-to-end numeric claim for the vision port, and it is measured on silicon
+feature maps, not simulated ones.
+
+**Still open in Phase C**: the head currently runs under onnxruntime on the host, not on the board's
+P550. Porting it to dependency-free C++ (DFL softmax + integral, anchor decode, NMS) and adding
+box-level output is the remaining work, plus the `es_model_*` C ABI wiring.
