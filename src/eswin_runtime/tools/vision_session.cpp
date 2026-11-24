@@ -589,13 +589,16 @@ int main(int argc, char **argv) {
                     std::vector<eswin::vision::Mask> masks;
                     int ph = 0, pw = 0;
                     if (seg_masks > 0) {
+                        const auto pr0 = std::chrono::steady_clock::now();
                         if (!eswin::vision::proto_forward(hw, hc, maps[0].data(), proto, &herr)) {
                             std::printf("FAIL: proto: %s\n", herr.c_str());
                             ++failures;
                         } else {
                             ph = pw = 2 * (img_size / 8);
-                            std::printf("  proto: %zu floats [%d,%d,%d]\n", proto.size(),
-                                        seg_masks, ph, pw);
+                            std::printf("  proto: %zu floats [%d,%d,%d]  host %.4f ms\n",
+                                        proto.size(), seg_masks, ph, pw,
+                                        std::chrono::duration<double, std::milli>(
+                                            std::chrono::steady_clock::now() - pr0).count());
                             if (!proto_golden.empty()) {
                                 std::vector<uint16_t> g;
                                 if (!read_file(proto_golden, g, proto.size() * 2)) ++failures;
@@ -618,9 +621,12 @@ int main(int argc, char **argv) {
                                 }
                             }
                             const size_t anchors = raw.size() / (4 + hc.num_classes);
+                            const auto ma0 = std::chrono::steady_clock::now();
                             masks = eswin::vision::assemble_masks(proto, ph, pw, coeff,
                                                                   anchors, dets, hc);
-                            std::printf("  masks: %zu\n", masks.size());
+                            std::printf("  masks: %zu  host %.4f ms\n", masks.size(),
+                                        std::chrono::duration<double, std::milli>(
+                                            std::chrono::steady_clock::now() - ma0).count());
                         }
                     }
                     if (!json_out.empty()) {

@@ -86,6 +86,15 @@ int main(int argc, char **argv) {
         if (k == "input") ss >> in_path >> inC >> inH >> inW;
         else if (k == "in_atom") ss >> in_atom;
         else if (k == "out") { Spec s; ss >> s.name >> s.path >> s.C >> s.H >> s.W; specs.push_back(s); }
+        else if (k == "chain" || k == "in_staged") {
+            // This tool generates its own inputs and submits every loadable against that one
+            // input, so it cannot honour a chained dependency. Silently skipping `chain` lines
+            // made a chained manifest look swept while only the trunk was exercised — refuse
+            // instead, and sweep each chained stage standalone with its own correct input.
+            std::printf("FAIL: '%s' is not supported here; this tool sweeps one shared input. "
+                        "Sweep each chained stage standalone with its own input.\n", k.c_str());
+            return 2;
+        }
     }
     if (specs.empty() || inC == 0) { std::printf("FAIL: bad manifest\n"); return 1; }
     (void)in_path; (void)in_atom;   // stress generates its own inputs

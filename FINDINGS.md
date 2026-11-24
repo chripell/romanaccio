@@ -5220,3 +5220,51 @@ cold/warm first-touch, not geometry. Optimising the conversion is the obvious ne
 - **HW-01 sweep** for the new NPU geometries (the split stages and scaled convs) — not run.
 - The rescaled head is **not** the shipped default; `--head-npu` remains opt-in and the server still
   uses the CPU head.
+
+---
+
+## 76. Phase M closed — HW-01 clean on the new geometries, and the DSP target was the wrong 2%
+
+### 76.1 HW-01 sweep on every new NPU geometry: 0 / 3072
+
+12 new loadables (the four branches' s0 / scaled-s1 / s2), each swept **standalone with its own
+correct input**, 16 seeds × 8 repeats × 2 dies = 128 submits each:
+
+**0 failures out of 3072.** Kernel clean (0 `Oops:` / `kernel BUG`).
+
+**A trap found and fixed**: `stress_hw01_vision` silently **ignored `chain` lines**, so running it on
+`chain_rescaled.txt` reported `loadables=3 : 0/384 PASS` while sweeping only the trunk. That is a
+false pass for the intended scope. The tool now **refuses** `chain` / `in_staged` manifests, because
+it generates one shared input and cannot honour a dependency. Verified both directions: the chained
+manifest is rejected, a plain manifest still sweeps and passes.
+
+### 76.2 Seg attribution — the DSP mask matmul would optimise 2% of the cost
+
+Per-stage host timing added to the seg path. One image, 6 instances:
+
+| term | device | ms |
+| :--- | :--- | ---: |
+| trunk p3/p4/p5 submits | NPU | 9.219 |
+| **proto branch** (cv1 3×3, conv1x1+shuffle, cv2 3×3, cv3 1×1) | **CPU** | **159.520** |
+| **mask assembly** (coeffs × proto, sigmoid, crop, RLE) | **CPU** | **3.140** |
+
+**Decision, on measurement: do NOT move mask assembly to the DSP.** The plan's M item targeted the
+mask matmul, but that is **3.14 ms — 1.9% of the 162.7 ms host cost**. The proto convs are **98%**.
+Moving the matmul would add a DSP dispatch, an INT8 calibration boundary and a readback to shave a
+2% term, while leaving the dominant cost untouched.
+
+The right target is the **proto convs**, which are the same class of graph the NPU now runs correctly
+via the §75 rescale design. That is a follow-up, not this phase, and it is recorded as such.
+
+This satisfies the M gate's requirement for "a recorded decision on whether DSP actually beats 8×
+P550 here": for mask assembly the question is moot because the term is negligible; for the proto it
+is untested and is the worthwhile experiment.
+
+### 76.3 Phase M status
+
+- Accuracy gate **MET** (§75): rescaled NPU head matches the CPU head's detections.
+- Attribution table **MET** (§75.3 detect, §76.2 seg): every millisecond measured.
+- HW-01 on new geometries **MET** (§76.1).
+- Mask mAP unchanged at drop **1.099** (§63.4) — the seg path was not modified.
+- DSP mask matmul **resolved by decision**, not implemented, with the measurement above as the reason.
+- `--head-npu` remains **opt-in**; the shipped server still uses the CPU head.
