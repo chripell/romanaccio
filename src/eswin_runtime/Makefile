@@ -57,6 +57,7 @@ TOOL_FETCH     = $(BUILD_DIR)/eswin-fetch
 TOOL_CHAT      = $(BUILD_DIR)/eswin-chat
 TOOL_VISION    = $(BUILD_DIR)/vision_session
 TOOL_HEADCHK   = $(BUILD_DIR)/vision_head_check
+TOOL_HW01V     = $(BUILD_DIR)/stress_hw01_vision
 
 .PHONY: all test clean
 
@@ -104,6 +105,11 @@ $(TOOL_VISION): tools/vision_session.cpp $(OBJS)
 $(TOOL_HEADCHK): tools/vision_head_check.cpp src/vision/detect_head.cpp
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) tools/vision_head_check.cpp src/vision/detect_head.cpp -o $@ $(LDFLAGS)
+	@echo "Built: $@"
+
+$(TOOL_HW01V): tools/stress_hw01_vision.cpp $(OBJS)
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $< $(OBJS) -o $@ $(LDFLAGS)
 	@echo "Built: $@"
 
 $(TEST_NLP): $(TEST_DIR)/test_tokenizer_sampler.cpp $(OBJS)

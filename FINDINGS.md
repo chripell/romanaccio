@@ -4063,3 +4063,32 @@ geometries, both dies, ≥16 seeds at 1.50 GHz) has **not** been run — no such
 tree (`find src -name '*hw01*'` is empty), so it must be written before that gate can be claimed.
 HW-01 immunity is per-geometry and does not transfer from the LFM3/LFM2.5 sweeps, and vision convs
 have never been swept. Also still single-die (Die 0); the dual-die half of Phase D/E is untouched.
+
+### 57.3 HW-01-style sweep on the vision conv geometries — 0/384 per die at 1.50 GHz
+
+The plan referenced `stress_hw01_probe`, which does not exist in this tree. Wrote
+`tools/stress_hw01_vision.cpp` (+ make target) instead, adapting the **detector** rather than the
+LLM slot geometry: HW-01's signature is *silent intermittent numerical corruption*, so submit the
+**same input repeatedly and require bit-identical output**. Any divergence is a timing-margin event.
+
+HW-01 proper is a `W16A16 down_proj` / 8-of-8-token-slot hazard; this path is **FP16 convs**, so the
+slot mechanics do not transfer — only the droop-under-switching mechanism and its detector do. That
+limitation is stated rather than glossed.
+
+Clocks confirmed at the hazard point before running: both `51c00000.eswin-npu` and
+`71c00000.eswin-npu` at **`cur_freq = 1500000000`**.
+
+16 seeds (8 uniform-random, 8 worst-case ±6.0 alternating toggle to maximise simultaneous switching)
+× 8 repeats × 3 loadables, outputs re-primed and flushed before every submit (§57.1):
+
+| die | result |
+| :--- | :--- |
+| **Die 0** (the affected die in HW-01) | **0 / 384 failures — PASS** |
+| **Die 1** | **0 / 384 failures — PASS** |
+
+`dmesg`: 0 Oops/BUG, 0 `[NPU][DRIVER][ERROR]`.
+
+**Scope of the claim, deliberately narrow**: 384 submits/die is far smaller than the LLM sweeps
+(51,200 across 16 seeds for LFM2.5). This is **"no events observed at this sample size on these three
+geometries"**, not proof of immunity. It does not cover INT8/W16A16 vision builds, other resolutions,
+or the segmentation proto geometries. Re-run per new geometry — immunity is per-geometry.
