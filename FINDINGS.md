@@ -4867,3 +4867,37 @@ fusion of the three". The scale-0 stage loadables (`st0/st1/st2`) already exist 
 the comparison is like-for-like.
 
 Head still on the CPU; §66's status is unchanged. Nothing in the shipped path was modified.
+
+---
+
+## 68. Bisected: the head error is stage 1 (an 80-channel 3×3), not Ci=128 and not fusion
+
+Compiled the Ci=128 cls branch as separate stages (`bisect_stages.py` → EsAAC → `run_stage_bisect.py`).
+Each stage is fed its **own correct input** and scored against ORT on that input, so errors do not
+inherit. All four compiles exit 0 with `has no graph` = 0.
+
+| stage | shape | atom 0 | **atom 4** | atom 16 |
+| :--- | :--- | ---: | ---: | ---: |
+| `s0` Conv 128→80 3×3 +SiLU | Ci=128 | 1.581 | **0.00054 PASS** | 1.299 |
+| **`s1` Conv 80→80 3×3 +SiLU** | Ci=80 | 1.171 | **0.396 FAIL** | 1.020 |
+| `s2` Conv 80→80 1×1 | Ci=80 | 0.276 | 0.254 | **0.00000 PASS** |
+| `p01` stages 0+1 fused | Ci=128 | 1.048 | 0.396 FAIL | 1.118 |
+
+(rel-L2.) Three conclusions, each replacing a guess:
+
+1. **Ci=128 is innocent.** The first conv, fed the real NPU P4, is exact at atom-4 (5.4e-04).
+2. **Fusion is innocent.** `p01` fails at 0.39606 and `s1` alone fails at 0.39609 — the same error.
+   Fusing stage 0 in front changes nothing, so EsAAC's fusion is not the mechanism.
+3. **Stage 1 is the culprit** — a **3×3 conv with 80 input and 80 output channels**. It fails at
+   every atom width, and its `max_abs` is **116.1289 identically at atoms 0, 4 and 16**, i.e. the
+   worst element does not move when the input is permuted. That is not a layout signature.
+
+Also re-confirmed: the 1×1 stage is exact at **atom-16** (rel-L2 0.00000), consistent with §65.2.
+
+**Where this leaves §66/§67**: the "Ci-dependent" framing was wrong — the failing width is **80**,
+the cls-branch channel count, which is neither a power of two nor the 64 of the box branch. The
+scale-0 branch is exact because its stage 1 is 64→64 (§65, `st1` 1.9e-07). Next probe is therefore
+narrow and cheap: sweep **Co/Ci = 80** versus 64/96/128 on a *single* 3×3+SiLU conv with random
+weights, to see whether 80 itself is the trigger or whether it needs the real weight statistics.
+
+Head remains on the CPU; the shipped path is untouched.
