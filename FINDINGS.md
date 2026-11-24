@@ -3549,3 +3549,34 @@ suspicion now sits on the **weight blob's channel/tap ordering** as baked by EsA
 hardware reads — identity weights are invariant to most such permutations, dense weights are not.
 Next: inspect the compiled weight region with `eswin_compiler`'s `ModelReader` and compare its
 declared layout against the activation atom order derived here.
+
+### 55.9 EsAAC's weight-blob layout, derived exactly with weight tags
+
+Same trick as §55.8, applied to weights: bake per-axis tags (`co`, `ci`, `tap = kh*3+kw`) into the
+weight tensor, compile, and read blob `wtag_0` back with `eswin_compiler`'s `ModelReader`. No board
+run needed, and no FP16 value collisions — which had defeated nearest-value matching on the dense
+blob (only 3,603 of 36,864 values were unambiguous).
+
+First, the dense blob is confirmed to be **the same weights, permuted**: sorted-value cosine
+0.99999999999, max sorted diff 3.05e-05 (1-ULP FP16 rounding), identical nonzero count. It is *not*
+any of the 24 axis permutations, nor a simple output- or input-channel atom split.
+
+**Derived weight layout, verified on all 36,864 positions × 3 axes** (Co=Ci=64, 3×3):
+
+```
+blob order = [ Co/8 , Ci/4 , Kh*Kw , (Ci%4)/2 , Co%8 , Ci%2 ]
+  co = cog*8 + b ,  ci = cig*4 + c*2 + a
+```
+
+So weights are grouped **8 output channels × 4 input channels**, tap-major inside, with the input
+channel remainder split in two. Compare the activation layout from §55.8, which groups **4**
+channels: `[C/4, W%4, C%4, H, ceil(W/4)]`.
+
+Reproduce: `make_identity_probe.py --weight-tag co|ci|tap`, compile, then
+`inspect_weight_layout.py --model ... --onnx ...` for the structure dump.
+
+**Why this matters**: both layouts are now known exactly rather than guessed, so the dense-conv
+mismatch can be tested directly — pre-permute the ONNX weights by the inverse of this layout,
+recompile, and check whether the NPU then reproduces the *original* golden. If it does, EsAAC's
+weight ordering disagrees with what the hardware reads, and the inverse permutation is a workaround.
+That is the next experiment; no claim is made yet about which side is wrong.

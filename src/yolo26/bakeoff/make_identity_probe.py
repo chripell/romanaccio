@@ -36,11 +36,35 @@ def main() -> int:
                         "exactness; per-axis tags stay small so they work at real geometry. "
                         "Run channel/h/w separately and combine to recover the full mapping.")
     p.add_argument("--kernel", type=int, default=1, help="1 or 3; 3 uses a center-tap identity")
+    p.add_argument("--weight-tag", choices=["co", "ci", "tap"], default=None,
+                   help="instead of tagging activations, bake per-axis tags into the WEIGHTS and "
+                        "read them back from the compiled blob with ModelReader. Derives EsAAC's "
+                        "weight layout exactly, with no board run and no FP16 value collisions.")
     p.add_argument("--out-dir", type=Path, default=Path("."))
     args = p.parse_args()
 
     import onnx
     from onnx import TensorProto, helper, numpy_helper
+
+    if args.weight_tag:
+        Co = Ci = args.channels
+        co, ci, kh, kw = np.meshgrid(np.arange(Co), np.arange(Ci),
+                                     np.arange(3), np.arange(3), indexing="ij")
+        val = {"co": co, "ci": ci, "tap": kh * 3 + kw}[args.weight_tag]
+        x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, Ci, args.hw, args.hw])
+        y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, Co, args.hw, args.hw])
+        wi = numpy_helper.from_array(val.astype(np.float32), name="wtag")
+        n = helper.make_node("Conv", ["x", "wtag"], ["y"], kernel_shape=[3, 3],
+                             strides=[1, 1], pads=[1, 1, 1, 1], name="wtag")
+        g = helper.make_graph([n], f"wtag_{args.weight_tag}", [x], [y], initializer=[wi])
+        m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 13)])
+        m.ir_version = 8
+        onnx.checker.check_model(m)
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        path = args.out_dir / f"wtag_{args.weight_tag}.onnx"
+        onnx.save(m, str(path))
+        print(f"[out] {path}  weight tag={args.weight_tag}; compile then read blob 'wtag_0'")
+        return 0
 
     C, H, W = args.channels, args.hw, args.hw
     n = C * H * W
