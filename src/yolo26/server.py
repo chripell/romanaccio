@@ -211,6 +211,17 @@ async def segment(request: Request, file: UploadFile = File(...)):
     return await _infer(request, file, "segment")
 
 
+@app.post("/v1/infer")
+async def infer(request: Request, file: UploadFile = File(...)):
+    """Single entry point: `task` form field selects detect|segment (default detect)."""
+    form = await request.form()
+    task = str(form.get("task", "detect"))
+    if task not in ("detect", "segment"):
+        return JSONResponse({"error": f"unknown task '{task}'",
+                             "tasks": capabilities()["tasks"]}, status_code=400)
+    return await _infer(request, file, task)
+
+
 @app.get("/v1/samples")
 def samples():
     d = CFG["work"] / "samples"

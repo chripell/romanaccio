@@ -5512,3 +5512,28 @@ abort** mid-stream. Whole suite ALL PASS, 0 kernel Oops.
 - **Two concurrent streams** — not tested; the NPU lock serializes submits, so the honest expectation
   is interleaving, not parallelism, and no FPS claim is made.
 - UI live view — not built.
+
+---
+
+## 82. Phase O partial — `POST /v1/infer` and the `yolo26_app` CLI built and verified
+
+- **`POST /v1/infer`** — one entry point, `task` form field selects `detect|segment` (default
+  `detect`); an unknown task returns **400** with the available tasks listed.
+- **`src/yolo26/yolo26_app.py`** — CLI over the same API the web UI uses, so the two cannot drift.
+  `--task`, `--conf`, `--iou`, `--json`, and `--list` (healthz + models + streams).
+
+Verified on `roma`:
+
+| call | result |
+| :--- | :--- |
+| CLI `--task detect` | 6 detections, **734.5 ms**, head=cpu, boxes in original pixels |
+| CLI `--task segment` | 6 detections, **917.6 ms**, every instance `+mask` |
+| `POST /v1/infer` `task=nope` | **400** |
+
+### 82.1 Phase O status
+
+- `/v1/infer` — **DONE**; `yolo26_app` CLI — **DONE**.
+- **Golden-vs-NPU side-by-side panel** — not built.
+- **Variant selector** — not built (needs a second compiled variant).
+- **Cold-start root cause** — still an **observation, not a diagnosis**. Warmup and the 504 timeout
+  hide it; nothing in this session investigated it.
