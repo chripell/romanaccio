@@ -1,0 +1,346 @@
+# YOLO26 Dual-Die NPU Vision Plan (ESWIN EIC7700X / EIC7702)
+
+> **Target**: Ultralytics **YOLO26** (`n` and `s` first), object detection, static `1×3×640×640`, INT8.
+> **Silicon**: `roma` (DeepComputing FML13V03), dual EIC7702 NPU, 8× SiFive P550, MMZ **11.0 GiB/die**.
+> **Status (2026-11-24)**: **No NPU code built yet.** What *is* measured: the exported ONNX op
+> inventory of every candidate, their arithmetic counted from the graph, the vendor YOLOv3
+> performance anchor, and the DSP kernel catalogue. Everything else is labelled a projection.
+> **Supersedes**: the YOLO11 draft. Directory renamed `src/yolov11/` → `src/yolo26/` on user decision.
+> **Reference plans**: [`../LFM2.5-8B-A1B/PLAN.md`](../LFM2.5-8B-A1B/PLAN.md) (structure/gates),
+> [`../TranslateGemma-4B-IT/PLAN.md`](../TranslateGemma-4B-IT/PLAN.md) (evidence-first discipline).
+> **Errata that govern this port**: [`../../findings/HARDWARE_BUGS.md`](../../findings/HARDWARE_BUGS.md) HW-01…HW-07.
+
+---
+
+## 0. What Changed From the YOLO11 Draft, and Why
+
+The previous draft was written before the LFM3/LFM2.5 bring-up, before the errata catalog, and
+before any vision graph was actually exported and inspected. Eleven load-bearing claims were wrong
+or unanchored. They are corrected here rather than quietly edited, because each changes a decision.
+
+| Previous claim | Reality (source) | Consequence |
+| :--- | :--- | :--- |
+| Target YOLO11 | **YOLO26**: +1.4 mAP (n) / +1.6 (s) at **fewer** FLOPs, DFL-free, NMS-free path (§1.1) | Better accuracy *and* less work; user chose the switch |
+| "130–180 FPS single-die, >70% compute utilization" | **Unanchored.** Only measured vision point: full YOLOv3 @416 = 65.86 GFLOPs in 15.93 ms = **4.13 TFLOP/s = 41.4%** of one die (§1.2) | Nano models are overhead-bound, not TOPS-bound. FPS becomes a measurement gate |
+| "DFL → CMAC" | DFL is a **softmax** over 16 bins + integral projection. **Softmax is DSP-only** (`NPU_OPERATIONS.md` §4) | YOLO26 removes DFL entirely — a real lowering win, not a cosmetic one |
+| "C2PSA → CMAC + SDP Softmax" | The NPU has **no softmax**. Measured: 2 Softmax nodes fall to DSP in every candidate | Attention blocks cost DSP dispatches; budget them |
+| Export `opset=17` | EsAAC SIGSEGVs above opset 13 and on external `.data` (HW-07) | **opset 13, static, folded constants** — already verified to export cleanly |
+| "`es_nn_runtime` ioctl driver" | Real ABI: `ES_NPU_*` in `libedla_runtime.so.1.0`, `ES_SYS_*` in **`libes_memory.so`**, `/dev/npu0`,`/dev/npu1` | Use `src/eswin_runtime`, not an invented API |
+| Dual-die "zero mutual contention" | Vendor runtime keeps **process-global** device state; two dies in one process → `0xA00F6046`. Cross-die ioctl lock ≈ **0.35 ms** (HW-05) | One `WorkerDaemon` **process per die**, NUMA-pinned |
+| No errata awareness | HW-01 IR-drop, HW-02 cache maintenance, HW-04 residency, HW-06 stale tails all apply | Each gets an explicit gate below |
+| "NMS on RISC-V RVV" | DSP NMS kernels exist (`libes_nms_v2.so`); **YOLO26 e2e removes NMS altogether** | The e2e head deletes the entire host post-processing stage |
+| "500 COCO images, KL divergence" | FINDINGS §46: **activation boundary** quantization is what destroys accuracy; `per_tensor` quant-stats **SIGSEGVs EsAAC** | Per-channel symmetric weights, `int8_step = threshold/127`, calibration validated by mAP not by KL alone |
+| No residency budget | **62 models/die ceiling**; the 63rd load fails and the next unload **Oopses the kernel** (HW-04) | Loadable count is a hard design constraint (§6) |
+
+---
+
+## 1. Executive Summary
+
+### 1.1 Why YOLO26 — measured, not asserted
+
+Published COCO val @640 (Ultralytics docs, fetched 2026-11-24) and **our own graph-counted arithmetic**:
+
+| Model | mAP 50-95 | Params | GFLOPs (counted) | Nodes | NPU ops | DSP ops | Output |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| YOLO11n | 39.5 | 2.6 M | **6.512** | 320 | 303 | 4 | `[1,84,8400]` |
+| **YOLO26n** | **40.9** (40.1 e2e) | 2.4 M | **5.419** | 368 / 384 | 350 / 351 | 4 | `[1,84,8400]` / **`[1,300,6]`** |
+| YOLO26s | **48.6** (47.8 e2e) | 9.5 M | **20.749** | 368 / 384 | 350 / 351 | 4 | same |
+| YOLO12n | 40.6 | 2.6 M | 7.5 (pub.) | 484 | 459 | **11** | `[1,84,8400]` |
+
+Reproduce: [`bakeoff/export_and_inventory.py`](bakeoff/export_and_inventory.py) → `bakeoff/inventory.json`.
+Our counted GFLOPs agree with the published figures to ~2%, which validates the counter.
+
+**YOLO12 was rejected on measurement**: 9 Softmax nodes vs 2, all DSP-only. Ultralytics themselves
+recommend YOLO11 or YOLO26 for production and keep YOLO12 for benchmarking. RT-DETR/D-FINE were not
+pursued for the same reason — a transformer decoder is softmax + Gather, neither of which the NPU has.
+
+### 1.2 Performance — an honest floor, not a promise
+
+The only measured vision throughput on this board is the vendor end-to-end YOLOv3 loadable:
+
+- `end2endyolov3s416_batch1_int8_npu_b1.model`, **15.93 ms** Die 0 / 16.15 ms Die 1 (FINDINGS §1).
+- Its ONNX (`EIC7x_Release_20250730_nn/sample/yolov3/model/`, 247.7 MB FP32 ≈ 61.9 M params, i.e.
+  **full YOLOv3**, not tiny) counts **32,932,037,632 MACs = 65.864 GFLOPs**, 0 unresolved nodes.
+- ⇒ **4.13 TFLOP/s effective, 41.4% of one die's ~9.995 TOPS INT8 peak.**
+
+Applying that same effective rate gives a **compute-only floor**:
+
+| Model | GFLOPs | Compute floor @4.13 TFLOP/s | Implied FPS (floor) |
+| :--- | ---: | ---: | ---: |
+| YOLO26n | 5.419 | **1.31 ms** | 763 |
+| YOLO26s | 20.749 | **5.02 ms** | 199 |
+| YOLO11n | 6.512 | 1.58 ms | 632 |
+
+**These floors are almost certainly not achievable for the nano model, and the plan does not claim
+they are.** A 41%-utilization figure was measured on a *large* model with 246 nodes and 75 convs
+ amortising per-submit cost over heavy arithmetic. YOLO26n has **384 nodes / 102 convs** and 12× less
+arithmetic per node, so fixed costs dominate: per-loadable submit overhead, DMA setup, cache
+maintenance (HW-02), and 4 DSP dispatches + 24 unlisted ops per frame. The YOLO11 draft's error was
+assuming compute-bound behaviour transfers down the size curve.
+
+**Therefore Phase 0 measures the overhead before any FPS is promised.** The realistic expectation
+is that YOLO26**s** lands closer to its compute floor than YOLO26**n** does, and that the interesting
+engineering is in *reducing dispatch count*, not in TOPS.
+
+### 1.3 Feasibility verdict
+
+**HIGH for the backbone/neck, MODERATE for the end-to-end tail.** 351 of 384 nodes map to NPU
+engines. The 4 DSP ops (2 Softmax, 2 Resize) have kernels. Of the 24 "unlisted" ops, **22 have a
+verified DSP kernel** (§2.3); only `Split` and `Expand` are unresolved and both are usually
+metadata/broadcast. Nothing here resembles the LLM ports' hard problems — no KV cache, no RoPE, no
+2 GiB weight blobs, no bandwidth wall.
+
+---
+
+## 2. Measured Architecture & Hardware Lowering
+
+### 2.1 YOLO26n end-to-end graph, by engine (opset 13, static 640, simplify=True)
+
+| Engine | Ops | Count |
+| :--- | :--- | ---: |
+| **NPU** | Conv 102, Mul 90, Sigmoid 88, Concat 24, Add 21, Reshape 12, Transpose 5, MatMul 4, MaxPool 3, Sub 1, Flatten 1 | **351** |
+| **DSP** | Softmax 2, Resize 2 | 4 |
+| **Unlisted** | Split 12, GatherElements 3, Slice 2, TopK 2, Expand 2, ReduceMax 1, Mod 1, Div 1 | 24 |
+| **Metadata** | Unsqueeze 4, Cast 1 | 5 |
+
+Two things worth noting:
+
+- **SiLU is decomposed into `Sigmoid` + `Mul`** (88 + 90 nodes). Both are NPU SDP — LUT and eltwise.
+  This is the good case: no `GELU`, which *is* DSP-only. The activation story is entirely on-array.
+- **Only 102 Convs behind 384 nodes.** Loadable count after EsAAC fusion — not node count — is what
+  drives submit overhead and residency. Phase 0 must report it.
+
+### 2.2 What the NPU cannot do (from `findings/NPU_OPERATIONS.md` §4)
+
+`Softmax`, `LayerNormalization`, `RMSNormalization`, `Gather`, `ScatterND`, `GELU` → **DSP only**.
+`Resize` → HAE or DSP. Everything else in this graph is native.
+
+### 2.3 DSP kernel availability — verified against the actual catalogue
+
+Checked in `deep/rootfs-esssim/home/eswin/dsp_kernels/` (372 plugins):
+
+| Op needed | Kernel present | File |
+| :--- | :--- | :--- |
+| Softmax | yes | `libes_onnx_softmax_*.so` |
+| Resize | yes | `libes_crop_and_resize_f16f16_{bilinear,nearest}_{chw,hwc}.so` |
+| TopK | **yes** | `libes_onnx_topk_f16f16.so`, `libes_onnx_topk_s8s8.so`, `libes_topk_s16*.so` |
+| GatherElements | **yes** | `libes_onnx_gather_elements.so` |
+| ReduceMax | yes | `libes_onnx_reduce_max_s8s8.so`, `_s16s16.so` |
+| Mod | yes | `libes_onnx_mod_f16f16.so`, `_i32i32.so` |
+| Slice | yes | `libes_onnx_slice.so` |
+| Div | yes | `libes_onnx_div_s8s8.so`, `_f16f16.so` |
+| **Split** | **no kernel found** | Likely RUBIK/metadata (zero-copy). **Verify in Phase B.** |
+| **Expand** | **no kernel found** | Likely broadcast fold. **Verify in Phase B.** |
+
+**Detection-output kernels exist for YOLOv3/v4/v5/v6/v7/v8/v9/v11, damo_yolo, ppyoloe, yolo5face,
+ssd — but not for YOLO26.** `libes_detection_out_{f16f16,f16f32,s16f16,s16f32}_yolov11.so` are
+present. This matters for head choice (§3).
+
+---
+
+## 3. Head Choice — the Decision That Shapes the Whole Port
+
+YOLO26 ships two heads. This is the single most consequential design choice in the plan.
+
+| | one-to-many (default) | **one-to-one (end-to-end, `nms=False`)** |
+| :--- | :--- | :--- |
+| Output | `[1, 84, 8400]` | **`[1, 300, 6]`** |
+| Elements read back per frame | **705,600** | **1,800** (**392× less**) |
+| Host work | anchor decode + confidence filter + NMS | threshold filter only |
+| mAP (n) | 40.9 | 40.1 (−0.8) |
+| Extra ops | — | TopK 2, GatherElements 3, ReduceMax 1, Expand 2, Mod 1 |
+| Vendor DSP post-proc kernel | none for YOLO26; YOLO11's expects **DFL**, which YOLO26 removed | **not needed** |
+
+**Decision: build the end-to-end head first.** Reasoning:
+
+1. **HW-02 makes readback expensive.** MMZ `NoCache` reads are 10–60 MB/s; `Cached` is 1.74–2.89 GB/s
+   with explicit invalidate/flush. 705,600 elements is ~0.7 MB (INT8) to ~2.8 MB (FP32) *per frame*,
+   plus cache maintenance over the whole allocation. At 60 FPS that is a real bandwidth and CPU
+   budget. 1,800 elements is ~7 KB and effectively free.
+2. **It deletes the host NMS stage entirely** — the stage the YOLO11 draft spent a whole section
+   optimising with RVV. Not needing it beats optimising it.
+3. **The one-to-many fallback is worse than it looks**: there is no YOLO26 detection-out DSP kernel,
+   and the YOLO11 kernel cannot be assumed compatible because **YOLO26 removed DFL**, changing the
+   box encoding the kernel decodes. Reusing it would need reverse-engineering the kernel's ABI.
+4. Cost: −0.8 mAP and 5 extra selection ops, all of which have DSP kernels except `Expand`.
+
+**Fallback**: if EsAAC cannot lower the selection tail, compile the **backbone+neck only** and run
+the one-to-many head's decode+NMS on the host (or via `libes_nms_v2.so`). Keep this as an explicit
+branch, not a silent degradation.
+
+---
+
+## 4. Memory Layout — Much Easier Than the LLM Ports
+
+| Item | Size | Note |
+| :--- | ---: | :--- |
+| YOLO26n INT8 weights | **~2.4 MB** | 2.4 M params. **HW-03 (2 GiB mmap truncation) is irrelevant here** |
+| YOLO26s INT8 weights | ~9.5 MB | Still three orders of magnitude below the LLM blobs |
+| Input frame `1×3×640×640` | 1.23 MB uint8 / 4.9 MB FP32 | Prefer uint8 into SDP input normalisation |
+| Peak feature maps | tens of MB | 640×640 stride-2 stem is the largest; budget in Phase B from the compiled surfaces |
+| Output (e2e) | **7.2 KB** FP32 | vs 2.8 MB for one-to-many |
+
+Consequences:
+- **No weight chunking, no `POSIX_FADV_DONTNEED` streaming, no bandwidth wall.** The entire model
+  fits in a fraction of one die's 4 MiB SPRAM-adjacent budget and trivially in MMZ.
+- **Activations, not weights, are the memory story.** Size surfaces from the compiled loadable, and
+  keep them **entry-sized** — HW-06 and the LFM3 buffer-sizing experiment showed that shrinking
+  output buffers to the measured write extent breaks first-run determinism because the graph reads
+  stale bytes between tensor end and descriptor end.
+- **Any buffer the CPU reads must be `Cached`** with explicit invalidate (HW-02). The e2e output is
+  tiny, so this is cheap — another reason to prefer it.
+
+---
+
+## 5. Quantization Strategy
+
+Vision is the NPU's home turf: **W8A8** is the intended target, unlike the LLM ports where §46
+forced W8A16 + INT16 dyntok. But §46's *lesson* transfers even though its *recipe* does not:
+
+> INT8 **weights** were innocent (logits cosine 0.99890); **activation/boundary** quantization was
+> guilty (0.83899). Calibration quality, not weight precision, decided accuracy.
+
+- [ ] Weights: **per-channel symmetric**. `per_tensor` in a quant-stats table **SIGSEGVs EsAAC**.
+- [ ] Table format: `int8_step == threshold / 127` (strict symmetric absmax, no zero-point) —
+      verified across all 247 blobs of the vendor YOLOv3 sample. Generate with the existing
+      `make_quant_table.py` approach rather than EsQuant.
+- [ ] Calibration: representative COCO `val2017` images, **≥500**, spanning small/large objects,
+      night/day, dense/sparse. Not a handful of frames — the LFM3 INT8 failure traces partly to a
+      512-token calibration set.
+- [ ] **Validate by mAP, not by KL divergence alone.** The acceptance metric is task accuracy.
+- [ ] If W8A8 loses too much: fall back to INT16 activations on the sensitive layers (SDP/PDP and
+      several DSP kernels support `s16`), keeping INT8 weights. The `s16f32` detection kernels exist.
+- **Gate**: mAP50-95 drop **< 1.0** vs the FP32 golden on a fixed COCO val subset; per-layer cosine
+  ≥ 0.99 on the backbone.
+
+---
+
+## 6. Loadable Inventory & Residency (HW-04)
+
+- **62 models/die is a hard ceiling**; the 63rd load fails and the next unload/submit **Oopses
+  `eic7700_npu`**, requiring a reboot. Design for **< 55/die** with margin.
+- 102 Convs does **not** mean 102 loadables — EsAAC fuses. **Phase 0 must report the actual loadable
+  count and per-submit cost**; that number, not GFLOPs, decides whether nano is viable.
+- Dual-die: one **`WorkerDaemon` process per die** (vendor state is process-global), NUMA-pinned
+  (Die 0 → cores 0–3, Die 1 → cores 4–7). Never allocate cross-NUMA.
+- Two deployment topologies, both legitimate:
+  - **2-stream**: each die runs its own full model on its own camera. Verified **2.00× linear
+    scaling** on YOLOv3 (124.5 FPS aggregate). Simplest, no cross-die traffic.
+  - **Pipelined**: split backbone/neck across dies for single-stream latency. Costs D2D transfers
+    (ceiling 21.85 GB/s) and the ~0.35 ms cross-die ioctl lock (HW-05). Only worth it if
+    single-frame latency is the requirement.
+- **Default to 2-stream.** It is the measured, contention-free configuration.
+
+---
+
+## 7. Roadmap
+
+Model-tier guidance follows the standing convention: **flash** for mechanical steps, **max** where a
+subtle error costs silicon time.
+
+### Phase 0 — Overhead characterisation (the gate the old plan lacked) — **max**
+- [ ] Compile a trivial 1-conv loadable and measure **per-submit cost** end to end on `roma`
+      (master time vs driver time, the FINDINGS §40.1 method).
+- [ ] Compile YOLO26n backbone-only and count **loadables**, resident models/die, and total submit
+      time vs total arithmetic time.
+- [ ] Re-measure the vendor YOLOv3 anchor to confirm the 15.93 ms figure still holds on today's
+      kernel/driver (do not trust a months-old number).
+- **Gate**: a written cost model `T_frame ≈ N_submits × t_submit + GFLOPs/4.13e12 + t_DSP + t_readback`
+  with every term measured. **Only then** publish an FPS target.
+
+### Phase A — Golden data on the RTX 3090 — **flash**
+- [x] Export opset-13 static ONNX for YOLO26n/s, both heads (`bakeoff/export_and_inventory.py`).
+- [ ] `make_golden.py`: FP32 onnxruntime + PyTorch on a fixed image set (≥32 COCO val images),
+      saving input, per-layer feature maps, final output, and decoded detections → `golden_ref.npz`.
+- [ ] **Check array ranks before wrapping** — the LFM3 golden fixture stored `input_ids` already 2D
+      and an extra bracket cost a session of misdiagnosis.
+- **Gate**: golden reproduces bit-identically across two runs; detections match Ultralytics
+      `model.predict()` on the same images.
+
+### Phase B — Compile & functional validation — **max**
+- [ ] Build the `--quant-stats` table (§5) and compile in the `simulator` container via `/ipc`.
+- [ ] **Grep every log for `has no graph` and count outputs** — EsAAC exits 0 on failure (HW-07).
+      Output lands in `/tmp/model_files/`, **not** the `-o` path.
+- [ ] Resolve `Split` and `Expand` (§2.3): confirm they lower to RUBIK/metadata or find a DSP path.
+- [ ] `eswin-sim` differential against the Phase A golden.
+- **Gate**: cosine ≥ 0.999 per output; e2e detections match golden within tolerance; resident
+      count < 55/die.
+
+### Phase C — Runtime engine — **max**
+- [ ] Reuse `src/eswin_runtime`: `WorkerPool` (per-die process isolation), DMA alloc/flush,
+      `es_model_*`/`es_session_*` C ABI. Do **not** write a new NPU binding layer.
+- [ ] Init order: `ES_NPU_GetNumDevices()` **before** `SetDevice`/load/prepare, else
+      `0xA00F6045`/`0xA00F6048`/`0xA00F604A`.
+- [ ] `Cached` output buffers + explicit invalidate; entry-sized surfaces (§4).
+- [ ] Host post-processing: threshold filter on `[1,300,6]`. No NMS, no anchor decode.
+- **Gate**: host build clean; `--verify-golden` plumbing runs end to end in fallback mode.
+
+### Phase D — Silicon bring-up & errata sweep — **max**
+- [ ] `--verify-golden` with **DETERMINISM / SENSITIVITY / RESTORE** integrity checks: re-run
+      bit-identical; corrupting a span of weights must move the metrics; restoring must reproduce.
+      A gate that cannot fail is worthless.
+- [ ] **`stress_hw01_probe` on YOLO26's own conv geometries, both dies, ≥16 seeds**, at 1.50 GHz.
+      HW-01 immunity is **per-geometry** and does not transfer from LFM3/LFM2.5 — vision convs are
+      a different shape family entirely and have never been swept.
+- [ ] Long-run soak (≥10k frames), `dmesg` clean, `setDevice` count zero in `journalctl`.
+- **Gate**: 0 HW-01 failures under the chosen slot policy; no Oops; deterministic across runs.
+
+### Phase E — Throughput & dual-die — **flash** for runs, **max** for analysis
+- [ ] Measure against the Phase 0 cost model; attribute any shortfall to a specific term.
+- [ ] 2-stream dual-die scaling; compare to the YOLOv3 2.00× reference.
+- [ ] If overhead-bound: reduce dispatch count (fusion, batching frames per submit) before chasing
+      TOPS.
+- **Gate**: measured FPS recorded with the cost-model breakdown; ≥1.8× dual-die scaling.
+
+### Phase F — Task accuracy — **flash**
+- [ ] mAP50-95 on COCO `val2017` (full or a fixed 1000-image subset), INT8 vs FP32 golden.
+- [ ] Compare against the published 40.9 / 40.1 (n) as a *sanity* check only — our subset and
+      pipeline differ, so it is not a like-for-like claim.
+- **Gate**: mAP drop < 1.0 (§5).
+
+### Phase G — Product surface: camera + board web server — **flash**
+- [ ] CLI: `yolo26_app --image/--video/--camera`, annotated output, JSON detections.
+- [ ] V4L2/RTSP capture into MMZ; zero-copy where the driver allows.
+- [ ] **Board web server following `src/lfm3_harness/`**: FastAPI, zero-build SPA, **no pydantic v2
+      models** — `roma` has pydantic 1.10 and that is exactly why the harness runs there while
+      `lfm3_openai_server.py` cannot. Live MJPEG/WebRTC preview with overlaid boxes, per-stream FPS
+      and latency, model/variant selector, systemd unit under `deploy/`.
+- [ ] Capability-gate the UI: never advertise a camera or variant that is not actually reachable.
+- **Gate**: live LAN verification on `roma`, two concurrent streams, clean teardown
+      (`PORTS_FREE`, `setDevice=0`, clean `dmesg`).
+
+---
+
+## 8. Decisions Taken (2026-11-24)
+
+1. **Switch YOLO11 → YOLO26.** User decision, on measured evidence: better mAP at fewer FLOPs,
+   DFL-free, and an end-to-end head. Directory renamed `src/yolov11/` → `src/yolo26/`.
+2. **End-to-end (one-to-one) head first**, one-to-many as an explicit fallback (§3). 392× less
+   readback and no host NMS; −0.8 mAP is an acceptable trade.
+3. **2-stream dual-die by default**, not pipelined. It is the measured 2.00× configuration with no
+   cross-die traffic.
+4. **W8A8 target, per-channel symmetric weights**, validated by mAP; INT16 activations as the
+   fallback for sensitive layers (§5).
+5. **No FPS claim until Phase 0 measures per-submit overhead.** The 41.4%-utilization anchor comes
+   from a large model and does not transfer to a nano one.
+6. **Detection only for now.** Segmentation/pose/OBB heads are deferred until detection is measured
+   end to end; each adds output tensors, calibration and verification work. *(Task scope was not
+   explicitly answered — this is the conservative default and is easy to revisit.)*
+7. **Reuse `src/eswin_runtime` and the `lfm3_harness` server pattern.** No new NPU binding layer,
+   no new web framework.
+
+---
+
+## 9. References & Reproduction
+
+| Artifact | How to regenerate |
+| :--- | :--- |
+| `bakeoff/inventory.json` | `python bakeoff/export_and_inventory.py --models yolo26n yolo26s yolo11n --opset 13` (on the 3090) |
+| `bakeoff/vendor_anchor.json` | `python bakeoff/export_and_inventory.py --models --inspect <vendor yolov3 onnx>` (any host with `onnx`) |
+| GPU box setup | `bakeoff/setup_vision_box.sh` → `~/vision-venv` (torch cu130 + torchvision + ultralytics 8.4.218) |
+
+- Hardware engines & op matrix: [`../../findings/NPU_OPERATIONS.md`](../../findings/NPU_OPERATIONS.md)
+- Errata: [`../../findings/HARDWARE_BUGS.md`](../../findings/HARDWARE_BUGS.md)
+- Measured benchmarks: [`../../FINDINGS.md`](../../FINDINGS.md) §1, §24, §40.1, §46
+- NUMA/bandwidth: [`../../findings/NUMA_MEMORY_AND_HARDWARE_BENCHMARK.md`](../../findings/NUMA_MEMORY_AND_HARDWARE_BENCHMARK.md)
+- Reference GPU box usage (golden data, exports): `deep/AGENTS.md` § "Reference GPU box (RTX 3090)"

@@ -31,7 +31,7 @@ romanaccio/
     ├── qwen2_fix/                    # Root cause fixes for Issue #47 (v1 standalone prototype)
     ├── qwen2_v2/                     # Qwen2 / DeepSeek chat engine (v2 using Open Runtime & anti-looping)
     ├── gemma-4-12B-it-Uncensored-Aquarion-INT8/ # Gemma-4 12B INT8 dual-die inference (PLAN.md)
-    ├── yolov11/                      # Ultralytics YOLO11 dual-NPU real-time vision (PLAN.md)
+    ├── yolo26/                       # Ultralytics YOLO26 dual-NPU real-time vision (PLAN.md)
     ├── TranslateGemma-4B-IT/         # TranslateGemma 4B machine translation (PLAN.md)
     ├── whisper/                      # OpenAI Whisper edge speech-to-text (PLAN.md)
     ├── qwen2_vl/                     # Qwen2-VL-2B multimodal vision-language model (PLAN.md)
@@ -86,10 +86,18 @@ A production-ready C11 and Python userspace runtime library (`libes_runtime.so`)
 ### 2.6 Modern Neural Network Acceleration Plans
 - **Gemma-4-12B-it INT8 (`src/gemma-4-12B-it-Uncensored-Aquarion-INT8/PLAN.md`)**:
   Comprehensive feasibility assessment and dual-die pipelined execution plan for the 12-Billion parameter Gemma-4 model. Partitions 48 transformer layers (24 per die) and the 262k LM head across 22 GiB of MMZ VRAM with hybrid sliding-window attention management.
-- **YOLO11 Real-Time Vision (`src/yolov11/PLAN.md`)**:
-  Ultralytics YOLO11 (n, s, m, l, x) acceleration roadmap utilizing the hardware CMAC, SDP (SiLU LUT), PDP (SPPF MaxPool), and RUBIK engines. Supports 130–180 FPS single-die inference and dual-die dual-camera concurrent 1080p60 streaming.
+- **YOLO26 Real-Time Vision (`src/yolo26/PLAN.md`)**:
+  Ultralytics YOLO26 (n, s) detection on the CMAC/SDP/PDP/RUBIK engines, using the DFL-free,
+  NMS-free end-to-end head (`[1,300,6]` output — 392× less host readback than the 8400-anchor path).
+  Supersedes the earlier YOLO11 draft on measured evidence: exported op inventories, graph-counted
+  GFLOPs, and a re-derived vendor YOLOv3 anchor (4.13 TFLOP/s effective, 41.4% of one die). FPS is
+  a measurement gate, not a claim — nano-scale models are dispatch-overhead-bound, not TOPS-bound.
 - **TranslateGemma-4B-IT (`src/TranslateGemma-4B-IT/PLAN.md`)**:
-  High-accuracy offline translation engine covering 55 languages. Ingests Google LiteRT (`.task` / `.tflite`) and Hugging Face weights, achieving 5.0–9.0 tokens/second on the dual-die pipeline.
+  High-accuracy offline translation engine. The Phase A-1 bake-off has been run (120 FLORES samples,
+  bf16 reference on an RTX 3090 vs the quantized board models): the board is competitive on
+  en-de/en-fr but collapses on Czech, so the port proceeds for multilingual scope. Calibrated
+  projection is ~4 tokens/second (~12 s per Latin sentence, ~20–28 s for Lao/Khmer/Armenian, which
+  carry ~3× the tokens). Ends in a board-hosted web service with a measured language capability map.
 - **OpenAI Whisper Speech-to-Text (`src/whisper/PLAN.md`)**:
   Privacy-preserving, fully offline voice transcription and dictation. Maps 1D audio convolutions and encoder attention directly to hardware, reaching >15x real-time transcription speeds.
 - **Qwen2-VL-2B Multimodal Assistant (`src/qwen2_vl/PLAN.md`)**:
