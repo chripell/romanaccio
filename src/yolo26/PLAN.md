@@ -409,13 +409,30 @@ one rounding from failing and must be treated as marginal, not comfortable.
 - [ ] Improve P5's margin (calibration/precision), since 1e-02 is not a safe operating point.
 
 ### Phase C — Runtime engine — **max**
-- [ ] Reuse `src/eswin_runtime`: `WorkerPool` (per-die process isolation), DMA alloc/flush,
-      `es_model_*`/`es_session_*` C ABI. Do **not** write a new NPU binding layer.
-- [ ] Init order: `ES_NPU_GetNumDevices()` **before** `SetDevice`/load/prepare, else
-      `0xA00F6045`/`0xA00F6048`/`0xA00F604A`.
-- [ ] `Cached` output buffers + explicit invalidate; entry-sized surfaces (§4).
-- [ ] Host post-processing: threshold filter on `[1,300,6]`. No NMS, no anchor decode.
-- **Gate**: host build clean; `--verify-golden` plumbing runs end to end in fallback mode.
+- [x] Reuse `src/eswin_runtime` driver/DMA layer — no new NPU binding layer.
+      `tools/vision_session.cpp` + `make build/vision_session`.
+- [x] Init order: device count before `set_device`/load/prepare.
+- [x] `Cached` output buffers, flush after staging before submit, entry-sized surfaces (§4).
+- [x] Host post-processing — **implemented as the full Detect head**, not just a threshold filter:
+      `src/vision/detect_head.{hpp,cpp}` does cv2/cv3, DFL, anchor decode, sigmoid and class-wise
+      NMS, dependency-free. The `[1,300,6]` shortcut only applies to YOLO26's e2e head, which EsAAC
+      cannot compile (TopK, §53.2); the yolov8n path needs the real decode.
+- **Gate**: host build clean; `--verify-golden` plumbing runs end to end. **MET** — see below.
+
+#### PHASE C RESULT — 2026-11-24 (FINDINGS §56)
+
+- Host and RISC-V builds clean, no warnings.
+- **Load and prepare ALL loadables before submitting any.** A `load→submit→unload` loop made only
+  the first loadable produce output (rest all-zero), order-independently. Fixed; three loadables
+  now verify in one process: p3 1.79e-03, p4 4.38e-03, p5 1.00e-02 — all PASS.
+- **End-to-end**: `head(NPU feature maps)` vs FP32 `full_model(image)` = **distance 8.14e-05**.
+- **C++ head on the board P550** vs the ONNX head, scored per section: box **1.71e-14**,
+  cls **7.59e-12**. 6 detections after NMS on COCO `000000000139`.
+- Timing: head is **3.02 s** on the P550 (naive scalar conv). Correctness first; vectorising is
+  Phase E. **No real-time claim.**
+
+Still open in C: wiring through the `es_model_*`/`es_session_*` C ABI rather than standalone tools,
+and `WorkerPool` per-die isolation (currently single-die, Die 0 only).
 
 ### Phase D — Silicon bring-up & errata sweep — **max**
 - [ ] `--verify-golden` with **DETERMINISM / SENSITIVITY / RESTORE** integrity checks: re-run
