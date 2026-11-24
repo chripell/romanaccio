@@ -4181,3 +4181,34 @@ End-to-end detection is now ≈ **8.18 ms NPU + 414 ms head ≈ 2.4 FPS** (was ~
 dominates by ~50×. The structural fix is to compile the head's 18 convs as NPU loadables too — they
 are ordinary 3×3/1×1 convs, which §55.13 showed the NPU handles at ~1e-07 — leaving only DFL, decode
 and NMS on the host. That is the next Phase E step, not a further micro-optimisation of the CPU loop.
+
+### 58.4 Head convs on the NPU: 20–40× faster but numerically WRONG — not adopted
+
+The structural idea was sound: the head's 18 convs are ordinary 3×3/1×1 chains, so extract each
+`cv2.i` / `cv3.i` branch (`extract_head.py --auto-output`, new flag) and compile it. **All six compiled
+cleanly** (exit 0, `has no graph` = 0). Ran them on Die 0 with atom-4-staged golden feature maps:
+
+| scale | branch | ms/submit | best cosine (NCHW) | verdict |
+| :--- | :--- | ---: | ---: | :--- |
+| 0 | cv2 (box, 64ch) | 0.4152 | 0.80308 | **FAIL** |
+| 0 | cv3 (cls, 80ch) | 0.5582 | 0.97528 | **FAIL** |
+| 1 | cv2 | 0.2072 | 0.77684 | **FAIL** |
+| 1 | cv3 | 0.2515 | 0.97842 | **FAIL** |
+| 2 | cv2 | 0.1389 | 0.80542 | **FAIL** |
+| 2 | cv3 | 0.1502 | 0.98668 (a4) | **FAIL** |
+
+Total NPU head time would be **~1.72 ms** versus 414 ms on the CPU — a 240× win — **but the numbers
+are wrong, so it is NOT adopted.** The optimised CPU head (§58.3) remains the correct path.
+
+Layout is ruled out: NCHW is the best of {NCHW, atom4, atom8, atom16} for five of six, and the sixth
+gains only 0.0003 from atom4. This is genuine numerical error, not a reading convention.
+
+**Untested suspect, named for the next probe**: every passing conv probe so far (§55.13, §55.14,
+§58.1) used **3×3** kernels. Each head branch ends in a **1×1** conv, which has never been tested in
+isolation. Also untested: real head weights (dynamic range) versus the 0.05-scaled random weights
+used in the passing chain probes. Note cv3 (80 out) is consistently much closer than cv2 (64 out),
+which is a hint worth following rather than a conclusion.
+
+Also fixed a real robustness gap found here: `vision_session` did not check that the dump
+`ofstream` opened, so a missing `--out-dir` silently produced no files and looked like a transfer
+failure. It now reports and counts that as a failure.

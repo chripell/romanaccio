@@ -265,8 +265,13 @@ int main(int argc, char **argv) {
         }
         std::string dump = out_dir + "/" + o.name + ".bin";
         std::ofstream df(dump, std::ios::binary);
-        df.write(reinterpret_cast<const char *>(p), static_cast<std::streamsize>(o.bytes()));
-        df.close();
+        if (!df) {
+            std::printf("FAIL: cannot write %s (does --out-dir exist?)\n", dump.c_str());
+            ++failures;
+        } else {
+            df.write(reinterpret_cast<const char *>(p), static_cast<std::streamsize>(o.bytes()));
+            df.close();
+        }
         if (!any || !finite) {
             std::printf("  %-6s %s  DEGENERATE (all_zero=%d finite=%d) -- refusing\n",
                         o.name.c_str(), dump.c_str(), (int)!any, (int)finite);

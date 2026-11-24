@@ -27,6 +27,10 @@ def main() -> int:
     p.add_argument("--from", dest="start", required=True, help="node-name prefix where the head begins")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--report", type=Path, default=None)
+    p.add_argument("--auto-output", action="store_true",
+                   help="use the last kept node's output as the graph output, instead of the "
+                        "original graph outputs. Needed when extracting an internal branch "
+                        "(e.g. one cv2/cv3 chain) whose result is not a model output.")
     args = p.parse_args()
 
     import onnx
@@ -64,7 +68,13 @@ def main() -> int:
     new_inputs = [helper.make_tensor_value_info(b, etypes.get(b, 1), shapes[b]) for b in boundary]
     used = {i for n in keep for i in n.input}
     kept_inits = [t for t in m.graph.initializer if t.name in used]
-    outs = [o for o in m.graph.output]
+    if args.auto_output:
+        last = keep[-1].output[0]
+        if last not in shapes:
+            raise SystemExit(f"no inferred shape for {last}")
+        outs = [helper.make_tensor_value_info(last, etypes.get(last, 1), shapes[last])]
+    else:
+        outs = [o for o in m.graph.output]
 
     g = helper.make_graph(keep, "detect_head", new_inputs, outs, initializer=kept_inits)
     head = helper.make_model(g, opset_imports=list(m.opset_import))
