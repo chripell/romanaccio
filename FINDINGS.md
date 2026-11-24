@@ -3102,9 +3102,9 @@ The offending tensors are the **C2PSA attention** reshapes `[1, 2, 400, 32]`
 overhead is not what limits a nano detector. The binding constraints are *compiler op coverage*
 and *DSP placement*, not dispatch count.
 
-### 53.5 But the trunk will not load: DSP op inside the SRAM task
+### 53.5 The trunk will not load at 640 — a resolution-dependent DSP resolution failure
 
-`es_run_model` on the trunk: `ES_NPU_LoadModelFromFile` returns −1, and `dmesg` shows:
+`es_run_model` on the 640 trunk: `ES_NPU_LoadModelFromFile` returns −1, and `dmesg` shows:
 
 ```
 [NPU][DRIVER][ERROR](read_input_address:196) dla_get_sram_address fail
@@ -3113,30 +3113,56 @@ and *DSP placement*, not dispatch count.
 [NPU][DRIVER][ERROR](create_executor:895) Failed to resolve dsp, ret = -1.
 ```
 
-**Bisected**: the trunk places `_model.13_Resize` in the **SRAM** task (and `_model.10_Resize` in the
-SYSTEM task). Compiling backbone-only — cut before `/model.10/`, so **no Resize at all** — loads and
-runs cleanly. So a **DSP op resident in an SRAM-interfaced task** is the blocker, not FP16 and not
-the graph shape: a control compile of the *vendor* YOLOv3 ONNX with the same `--gen-fp16-model=yes`
-loads and runs (**38.5140 ms, 25.96 FPS**, vs vendor INT8 15.87 ms → FP16 ≈ **2.4× slower**).
+**It is resolution-dependent, and the mechanism is NOT yet isolated.** Measured envelope for the
+same head-cut yolov8n trunk, FP16, identical flags:
 
-### 53.6 First open-compiled YOLO loadable running on silicon
+| Input | Resize task placement | Loads? | Latency |
+|---|---|---|---|
+| **416×416** | both in SRAM task 3 | **YES** | **2.9023 ms = 344.55 FPS** |
+| 512×512 | both in SRAM task 3 | no | same DSP error |
+| 640×640 | split: 1 SYSTEM, 1 SRAM | no | same DSP error |
+| 640, backbone only (no Resize) | — | **YES** | 4.5721 ms = 218.72 FPS |
 
-`yolov8n` backbone (cut before `/model.10/`), FP16, 640×640, Die 0, `-r 30`:
-**min 4.5331 / max 4.9571 / avg 4.5721 ms = 218.72 FPS**.
-Graph census after reachability pruning: **99 nodes, 27 Conv, 1,577,779,200 MACs = 3.156 GFLOPs,
-0 unresolved**. ⇒ **0.69 TFLOP/s = 13.8% of one die's FP16 peak** (4.99 TFLOPS).
+Two mechanisms were hypothesised and **both falsified by the next experiment**:
+- *"A DSP op in an SRAM task cannot load"* — false: 416 keeps **both** Resizes in the SRAM task and
+  loads fine.
+- *"Resize split across SYSTEM and SRAM tasks cannot load"* — false: 512 keeps both in SRAM and
+  still fails.
 
-Compare §53.1: the *large* INT8 YOLOv3 reaches 41.5% of INT8 peak. A small FP16 graph reaches far
-less of its own roofline — but 218 FPS absolute is ample. **Utilization does not transfer across
-model size or precision; only absolute measured latency does.**
+What survives is only the empirical envelope: **416 works, 512 and 640 do not**, for this graph.
+Not an FP16 problem either — a control FP16 compile of the *vendor* YOLOv3 graph at 416 loads and
+runs (**38.5140 ms, 25.96 FPS**, ≈2.4× slower than its INT8 build). `--first-level`,
+`--en-must-run-csc=no` and `--insert-blit-ops` all compile but none fixes the 640 load.
+
+**This probably explains the vendor's own choice of 416.** Treat 416 as the working resolution
+until the trigger is isolated; do not assume a larger input is merely slower.
+
+### 53.6 First open-compiled YOLO loadables running on silicon
+
+Two working points, both FP16, Die 0, `-r 30`, compiled by us from stock Ultralytics weights:
+
+| Loadable | Input | Nodes / Conv | GFLOPs | avg ms | FPS |
+|---|---|---|---:|---:|---:|
+| yolov8n **full trunk** (backbone+neck, head cut) | **416** | 167 live | — | **2.9023** | **344.55** |
+| yolov8n backbone only | 640 | 99 / 27 | **3.156** | 4.5721 | 218.72 |
+
+The backbone census is exact (**1,577,779,200 MACs**, 0 unresolved) ⇒ **0.69 TFLOP/s = 13.8% of one
+die's FP16 peak** (4.99 TFLOPS). Compare §53.1: the *large* INT8 YOLOv3 reaches 41.5% of INT8 peak.
+A small FP16 graph reaches far less of its own roofline — but 218–345 FPS absolute is ample.
+**Utilization does not transfer across model size or precision; only absolute measured latency does.**
+
+The 416 full trunk is the significant one: it is a **complete backbone+neck**, not a fragment, so
+only the detection head remains to be done off-NPU.
 
 ### 53.7 Consequences for the vision port
 
-- The real work is a **graph-normalization / island-splitting pass**, not the model choice: NPU conv
-  islands joined by host/DSP glue for Resize, attention and the detection head. This is what the
-  vendor's *extract* graph already embodies.
-- **YOLO26 costs one more blocker than YOLOv8** (C2PSA tiling). Choosing YOLO26 is still defensible
-  on accuracy/FLOPs, but the attention must be moved off the NPU path or re-expressed.
+- The real work is a **graph-normalization pass plus a head off the NPU**, not the model choice.
+  With the head cut, a full backbone+neck already compiles and runs at 416.
+- **Resolution is a hard gate, not a speed knob**: 416 loads, 512/640 do not (§53.5). Plan around
+  416 and isolate the trigger before promising 640.
+- **YOLO26 costs one more blocker than YOLOv8** (C2PSA tiling, §53.3). Choosing YOLO26 is still
+  defensible on accuracy/FLOPs, but its attention must be moved off the NPU path or re-expressed
+  before the trunk compiles at all.
 - `cut_graph.py` must **prune unreachable nodes** after a mid-graph cut, or any node/arithmetic
   census taken from the file is inflated (it silently counted a dead neck once before this was fixed).
 - EsAAC writes to **`<cwd>/model_files/`**, not `/tmp/model_files/`, when invoked from a working

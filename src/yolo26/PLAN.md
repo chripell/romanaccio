@@ -293,21 +293,24 @@ Full evidence: **`FINDINGS.md` §53**. Summary of what changed:
    compile (exit 0, 12.59 s, `has no graph` = 0) into **2 submodels**. So §1.2's warning that fixed
    per-submit costs would dominate was **wrong in its mechanism**: EsAAC fuses aggressively. The
    real constraints are *compiler op coverage* and *DSP placement*.
-3. **New blocker found: a DSP op inside an SRAM task will not load.** The trunk places
-   `_model.13_Resize` in the SRAM task; the driver rejects it
-   (`dla_get_sram_address fail`, `dsp_tensor_unfold bad memory type 1`). Bisected by compiling
-   backbone-only (no Resize), which loads and runs. Not an FP16 problem — a control FP16 compile of
-   the *vendor* graph loads fine (38.514 ms / 25.96 FPS, ≈2.4× slower than its INT8 build).
-4. **First open-compiled YOLO loadable on silicon**: yolov8n backbone, FP16 @640, Die 0 —
-   **4.5721 ms = 218.72 FPS**. 99 nodes / 27 Conv / **3.156 GFLOPs** (0 unresolved) ⇒ 0.69 TFLOP/s
-   = **13.8% of one die's FP16 peak**, versus the large INT8 YOLOv3's 41.5% of INT8 peak.
+3. **New blocker: resolution is a hard gate, not a speed knob.** The head-cut trunk **loads and runs
+   at 416** (**2.9023 ms = 344.55 FPS**) but **fails to load at 512 and 640** with
+   `dla_get_sram_address fail` / `dsp_tensor_unfold bad memory type 1`. Two mechanisms were
+   hypothesised and **both falsified**: "DSP op in an SRAM task" (416 keeps both Resizes in SRAM and
+   works) and "Resize split across tasks" (512 keeps both in SRAM and still fails). The trigger is
+   **not isolated**; `--first-level`, `--en-must-run-csc=no`, `--insert-blit-ops` all compile but
+   none fixes it. Not FP16 either — a control FP16 compile of the vendor graph loads (38.514 ms).
+   **This likely explains the vendor's own choice of 416.**
+4. **First open-compiled YOLO loadables on silicon**: the **full backbone+neck at 416 → 344.55 FPS**,
+   and backbone-only at 640 → 4.5721 ms / 218.72 FPS (99 nodes, 27 Conv, **3.156 GFLOPs**, 0
+   unresolved ⇒ **13.8% of one die's FP16 peak**, vs the large INT8 model's 41.5% of INT8 peak).
    **Utilization does not transfer across size or precision; absolute latency does.**
 
-**Revised critical path**: the work is a **graph-normalization / island-splitting pass** — NPU conv
-islands joined by host/DSP glue for Resize, attention and the head — not a quest to reduce dispatch
-count. `bakeoff/cut_graph.py` is the first piece of it (and must prune unreachable nodes, or censuses
-inflate). Note this costs **YOLO26 one more blocker than YOLOv8**: its C2PSA attention must be moved
-off the NPU path or re-expressed before the trunk will compile at all.
+**Revised critical path**: with the head cut, a **complete backbone+neck already runs**. The
+remaining work is (a) the detection head off-NPU, (b) isolating the resolution gate so 640 becomes
+available, and (c) for YOLO26 specifically, moving C2PSA attention off the NPU path — it is one
+blocker more than YOLOv8. `bakeoff/cut_graph.py` is the first tool for this (and must prune
+unreachable nodes, or censuses inflate).
 
 ### Phase A — Golden data on the RTX 3090 — **flash**
 - [x] Export opset-13 static ONNX for YOLO26n/s, both heads (`bakeoff/export_and_inventory.py`).
