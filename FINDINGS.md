@@ -3474,3 +3474,32 @@ did not use). The same conv *inside* the trunk contributes to a P3 that matches 
 
 **Not concluded**: this is not yet a proven compiler bug. Next: try `--gen-single-conv`, and build a
 2-node graph (conv + SiLU) to see whether the failure needs the graph to be literally single-op.
+
+### 55.7 Decisive control: a 3-channel standalone conv is EXACT. The discriminator is input channels.
+
+`--gen-single-conv` **SIGSEGVs (139)** — dead end. A 3-node `conv + Sigmoid + Mul` graph also fails
+(0.18355 raw / 0.06780 atom16), so **single-op-ness is not the discriminator either**.
+
+Then the control that settles it: extract `model.0/conv` — a standalone conv whose input is the
+**3-channel image** — compile, feed the same `input.bin`, compare against a fresh ORT golden:
+
+| Standalone graph | input C | output C | raw NCHW cosine | atom16 cosine |
+| :--- | ---: | ---: | ---: | ---: |
+| `model.0/conv` | **3** | 16 | **0.99999984** | −0.01056 |
+| `model.16/conv` s2 | 64 | 64 | 0.15788 | 0.06187 |
+| `model.16/conv` s1 | 64 | 64 | 0.16682 | 0.06684 |
+| `model.16/conv` s1 + SiLU | 64 | 64 | 0.18355 | 0.06780 |
+
+**A standalone loadable is not the problem, and neither is stride.** With a 3-channel input the
+isolated conv is essentially bit-correct (0.99999984). Every failing case has a **64-channel input**.
+So the discriminator is **input channel count exceeding the atom width** — multi-atom inputs need an
+input layout we have not yet determined; none of {NCHW, atom8, atom16, atom32, atom64, NHWC} matched.
+
+**Second finding, equally important**: `model.0`'s output (C=16) matches in **plain NCHW**, and the
+atom16 transform *destroys* it (−0.011). The trunk's P3 (C=64) needs atom16. So **the output layout is
+channel-count dependent** — there is no single global layout, and applying one uniformly is wrong.
+This retroactively explains why atom16 made P5 *worse* (§55.4).
+
+**Revised next step**: determine the multi-atom **input** convention, using `model.0` as the known-good
+anchor and a C=64 standalone conv as the failing case. The trunk's internal P4/P5 divergence is a
+separate question and should not be conflated with this one.

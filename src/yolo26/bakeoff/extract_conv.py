@@ -30,6 +30,9 @@ def main() -> int:
     p.add_argument("--override-stride", type=int, default=None,
                    help="rewrite the node's strides, to test whether stride is the discriminator. "
                         "Regenerate the golden from the SAME modified graph.")
+    p.add_argument("--append-silu", action="store_true",
+                   help="append Sigmoid+Mul (SiLU) after the conv, to test whether the failure "
+                        "needs a literally single-op graph. Regenerate the golden from this graph.")
     args = p.parse_args()
 
     import onnx
@@ -90,11 +93,22 @@ def main() -> int:
         out_shape = [ish[0], out_shape[1],
                      (ish[2] + pt + pb - kh) // s + 1,
                      (ish[3] + pl + pr - kw) // s + 1]
-    out_vi = helper.make_tensor_value_info(node.output[0],
-                                           etypes.get(node.output[0], 1),
-                                           out_shape)
+    nodes = [node]
+    final_out = node.output[0]
+    if args.append_silu:
+        sig = helper.make_node("Sigmoid", [final_out], [final_out + "_sig"],
+                               name=node.name + "_silu_sigmoid")
+        mul = helper.make_node("Mul", [final_out, final_out + "_sig"],
+                               [final_out + "_silu"], name=node.name + "_silu_mul")
+        nodes += [sig, mul]
+        final_out = final_out + "_silu"
+        out_shape = shapes[node.output[0]] if args.override_stride is None else out_shape
+        et = etypes.get(node.output[0], 1)
+    else:
+        et = etypes.get(node.output[0], 1)
+    out_vi = helper.make_tensor_value_info(final_out, et, out_shape)
 
-    g = helper.make_graph([node], f"isolated_{node.op_type}", act_inputs, [out_vi],
+    g = helper.make_graph(nodes, f"isolated_{node.op_type}", act_inputs, [out_vi],
                           initializer=kept_inits)
     iso = helper.make_model(g, opset_imports=list(m.opset_import))
     iso.ir_version = m.ir_version
@@ -103,7 +117,7 @@ def main() -> int:
 
     rec = {"node": node.name, "op": node.op_type, "out": str(args.out),
            "inputs": [{"name": v.name, "shape": shapes[v.name]} for v in act_inputs],
-           "output": {"name": node.output[0], "shape": out_shape},
+           "output": {"name": final_out, "shape": out_shape},
            "attrs": {a.name: (a.i if a.type == 2 else list(a.ints) if a.type == 7 else "?")
                      for a in node.attribute},
            "initializers": [t.name for t in kept_inits]}
@@ -112,7 +126,7 @@ def main() -> int:
     print(f"[out] {args.out}  {node.op_type} '{node.name}'")
     for v in act_inputs:
         print(f"  in  {v.name} {shapes[v.name]}")
-    print(f"  out {node.output[0]} {out_shape}")
+    print(f"  out {final_out} {out_shape}")
     print(f"  attrs {rec['attrs']}")
     return 0
 
