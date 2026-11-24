@@ -3268,10 +3268,41 @@ After reboot: vendor anchor **15.9611 ms / 62.65 FPS**, and our FP16 trunk **2.8
 `0xA00F6003` simply because the scp'd `.model` files were gone, which looks like a driver error but
 is file-not-found. Stage loadables under a persistent path (`~/vision_work/`), not `/tmp`.
 
-### 54.5 Status
+### 54.5 The simulator differential is NOT available for these loadables
 
-Phase B is **partially complete**: FP16 path compiles, loads and runs; the INT8 path compiles but is
-**blocked at submit**. The `eswin-sim` differential against the Phase A golden has not been run yet,
-so **no accuracy claim is made for either precision**. Next: isolate the INT8 EDMA failure (try
-per-tensor weights, narrower unification, and an INT8 compile of the vendor-shaped graph as a
-control), then run the differential.
+`eswin-sim -m yolov8n_416_trunk_npu_b1.model --input ... --output ...` reports success but prints:
+
+```
+[Hardware Engine Execution (CMAC + CACC)]
+  • Notice: Model does not have direct Conv/GEMM weight blobs; bypassing compute.
+```
+
+**All three dumped outputs are entirely zero** (verified: `allzero=True`, golden means 0.318 /
+0.049 / −0.105). Our open simulator does not recognise the weight-blob forms EsAAC emits for CNN
+graphs (`WsplitM_*`, `.sram.edma`), so it silently no-ops.
+
+**This is a trap worth recording**: a naive `--compare` run would have reported cosine ≈ 0 and
+blamed the model or the quantization, when the simulator never computed anything. Any future
+differential must first assert the outputs are non-degenerate.
+
+### 54.6 Board output capture not yet working (`es_run_model -i/-o`)
+
+`es_run_model -i <dir> -o <dir>` produced **no output and no files**, silently, exit 0, for both
+`in/input/0.bin` and `in2/s0/images.bin` layouts. The folder/file convention is undocumented and was
+not deduced; stop guessing.
+
+Useful fact learned from the vendor sample meanwhile: `essimulator/ifmap.bin` is **519,168 bytes**
+for `[1,3,416,416]` = exactly **1 byte/element**, and `yolov3.json` declares
+`scale.images = 0.007874015718698502` (= 1/127) with format `[1,3,416,416,1]`. So **INT8 model IO is
+quantized bytes with a 1/127 scale**, not float — relevant when we build our own capture path.
+
+**Next step is Phase C, not more guessing**: submit the loadable through `src/eswin_runtime`
+(`WorkerPool` / `probe_*` pattern) where we control the buffers, feed the golden input and dump the
+outputs ourselves. That also produces the real silicon-vs-golden differential, which is stronger
+than the simulator one.
+
+### 54.7 Status
+
+Phase B is **partially complete**: FP16 compiles, loads and runs; INT8 compiles but is **blocked at
+submit**; the simulator differential is **unavailable** (§54.5) and board output capture is
+**not yet working** (§54.6). **No accuracy claim is made for either precision.**
