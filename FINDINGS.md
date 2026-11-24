@@ -3183,3 +3183,22 @@ only the detection head remains to be done off-NPU.
   census taken from the file is inflated (it silently counted a dead neck once before this was fixed).
 - EsAAC writes to **`<cwd>/model_files/`**, not `/tmp/model_files/`, when invoked from a working
   directory — refining the earlier note.
+
+### 53.8 Islands must take ONE input: two dynamic inputs SIGSEGV EsAAC, including CNN shapes
+
+Running C2PSA off-NPU (§53.3) means NPU islands around it, and the island *after* attention needs two
+activations (attention output + residual/lateral map). Tested directly with
+`src/yolo26/bakeoff/make_two_input_probe.py`, opset 13, static `[1,64,13,13]` inputs:
+
+| Graph | Result |
+|---|---|
+| two inputs → `Concat` → 1×1 `Conv` | **exit 139 (SIGSEGV)** |
+| two inputs → `Add` | **exit 139 (SIGSEGV)** |
+
+So the earlier LLM-shaped finding (`MatMul`/`Gemm`) **generalizes to 4D CNN feature maps**: EsAAC's
+frontend cannot handle a second runtime input at all, regardless of op or shape.
+
+**Design consequence, now fixed rather than open**: each NPU island must receive **one** tensor.
+Where two activations are needed, the **host concatenates them along channel** and the island
+`Split`s internally — which is already proven to work, since the compiled trunks contain `Split`
+nodes. Do not design islands with multiple graph inputs.
