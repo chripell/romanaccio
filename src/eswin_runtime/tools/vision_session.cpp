@@ -36,6 +36,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -147,16 +148,18 @@ double cosine(const uint16_t *a, const uint16_t *b, size_t n) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        std::printf("usage: %s <manifest> [--out-dir DIR] [--verify-golden DIR] [--iters N]\n",
+        std::printf("usage: %s <manifest> [--out-dir DIR] [--verify-golden DIR] [--iters N] [--integrity]\n",
                     argv[0]);
         return 2;
     }
     std::string out_dir = ".", golden_dir;
     int iters = 1;
+    bool integrity = false;
     for (int i = 2; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--out-dir") && i + 1 < argc) out_dir = argv[++i];
         else if (!std::strcmp(argv[i], "--verify-golden") && i + 1 < argc) golden_dir = argv[++i];
         else if (!std::strcmp(argv[i], "--iters") && i + 1 < argc) iters = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--integrity")) integrity = true;
         else { std::printf("FAIL: unknown option %s\n", argv[i]); return 2; }
     }
 
@@ -271,6 +274,78 @@ int main(int argc, char **argv) {
                         o.bytes());
         }
     }
+    // Phase D gate integrity: a gate that cannot fail is worthless. Re-submit for determinism,
+    // perturb the input to prove the comparison is sensitive, then restore and require the
+    // baseline to reproduce exactly. Non-finite counts as movement, never as "no change".
+    if (integrity && !live.empty()) {
+        auto submit_all = [&]() {
+            for (const auto &L : live) {
+                // Re-prime and flush the output before every submit. The graph reads bytes between
+                // the tensor end and the descriptor end (§45.3); after a perturbed run that tail
+                // holds different values, which is why RESTORE was only ~0.99995 and varied run to
+                // run. Flush AFTER priming, BEFORE submit — the vendor flush writes back (§44).
+                std::memset(L.va, 0, kEntrySize);
+                drv.mem_flush_cache(L.fd);
+                DevBuf id{in_fd, 0, in_bytes, 0};
+                NpuTask t;
+                std::memset(&t, 0, sizeof(t));
+                t.taskId = 1; t.modelId = L.mid;
+                t.inputFdNum = 1; t.inputFd[0] = id;
+                t.outputFdNum = 1; t.outputFd[0] = L.od;
+                std::memset(&t.sdkPrivate, 0, sizeof(t.sdkPrivate));
+                t.state = 0;
+                if (drv.submit_task(&t, 1) != 0) return false;
+            }
+            return true;
+        };
+        std::vector<std::vector<uint16_t>> base;
+        for (const auto &L : live) {
+            const uint16_t *p = static_cast<const uint16_t *>(L.va);
+            base.emplace_back(p, p + L.spec->bytes() / 2);
+        }
+        auto same_as_base = [&](const char *label, bool want_same) {
+            bool ok = true;
+            for (size_t i = 0; i < live.size(); ++i) {
+                const uint16_t *p = static_cast<const uint16_t *>(live[i].va);
+                const size_t n = base[i].size();
+                bool identical = std::memcmp(p, base[i].data(), n * 2) == 0;
+                bool moved = !identical;
+                for (size_t k = 0; k < n && !moved; ++k)
+                    if (!std::isfinite(h2f(p[k]))) moved = true;
+                if (want_same ? !identical : !moved) {
+                    double d = 0, x = 0, y = 0, mx = 0;
+                    for (size_t k = 0; k < n; ++k) {
+                        const double a = h2f(p[k]), b = h2f(base[i][k]);
+                        d += a * b; x += a * a; y += b * b;
+                        mx = std::max(mx, std::fabs(a - b));
+                    }
+                    const double c = (x > 0 && y > 0) ? d / (std::sqrt(x) * std::sqrt(y)) : 0.0;
+                    std::printf("  INTEGRITY %s: %s unexpected (cos=%.10f max_abs=%.4f)\n",
+                                label, live[i].spec->name.c_str(), c, mx);
+                    ok = false;
+                }
+            }
+            std::printf("  INTEGRITY %-11s %s\n", label, ok ? "OK" : "FAILED");
+            return ok;
+        };
+
+        if (!submit_all() || !same_as_base("DETERMINISM", true)) ++failures;
+
+        // Perturb a real span of the input (offset 0 is always read; a mid-buffer offset can land
+        // in alignment padding where corruption is legitimately invisible).
+        std::vector<uint16_t> saved(in_bytes / 2);
+        std::memcpy(saved.data(), in_va, in_bytes);
+        uint16_t *ip = static_cast<uint16_t *>(in_va);
+        const size_t span = std::min<size_t>(in_bytes / 2, 512u * 1024u);
+        for (size_t k = 0; k < span; ++k) ip[k] ^= 0xFF00u;
+        drv.mem_flush_cache(in_fd);
+        if (!submit_all() || !same_as_base("SENSITIVITY", false)) ++failures;
+
+        std::memcpy(in_va, saved.data(), in_bytes);
+        drv.mem_flush_cache(in_fd);
+        if (!submit_all() || !same_as_base("RESTORE", true)) ++failures;
+    }
+
     for (const auto &L : live) { drv.unload_model(L.mid); drv.mem_free(L.fd); }
     drv.mem_free(in_fd);
     std::printf("%s (%d failure(s))\n", failures ? "FAIL" : "PASS", failures);

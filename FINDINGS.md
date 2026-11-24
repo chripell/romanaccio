@@ -4012,3 +4012,38 @@ sigmoid'd, and the C++ conv produces the pre-sigmoid logit, so applying sigmoid 
 re-running the whole raw pass; added `nms_from_raw` so the raw result is reused). 3 s is a naive
 scalar `O(Co·Ci·H·W·k²)` loop — correctness first; vectorising/threading it is Phase E work, not a
 claim of real-time performance.
+
+## 57. Phase D — gate integrity on the vision path, and the stale-tail mechanism confirmed again
+
+`vision_session --integrity` now runs the project's three-part gate before declaring success:
+**DETERMINISM** (re-submit, require bit-identical), **SENSITIVITY** (perturb the input, require every
+output to move), **RESTORE** (restore the input, require the baseline to reproduce exactly).
+Non-finite counts as movement, never as "no change"; the perturbation targets offset 0 because a
+mid-buffer offset can land in alignment padding where corruption is legitimately invisible.
+
+### 57.1 RESTORE failed until outputs were re-primed — §45.3 applies to vision too
+
+First run: DETERMINISM OK, SENSITIVITY OK, **RESTORE FAILED**. Adding per-output diagnostics showed
+it was *near*-miss, not corruption: `p5 cos=0.9999493508 max_abs=0.2399`, and **which** outputs
+failed varied between runs (first attempt all three, second only p5).
+
+That is the §45.3 stale-tail signature: the graph reads bytes between the tensor end and the
+descriptor end, and after the perturbed submit that tail holds different values.
+
+**Fix**: `memset` each output allocation to zero and `mem_flush_cache` it **before every submit**
+(flush after priming, before submit — the vendor flush writes back, §44). After that:
+
+```
+p3 1.7855e-03 PASS   p4 4.3768e-03 PASS   p5 9.9986e-03 PASS
+INTEGRITY DETERMINISM OK
+INTEGRITY SENSITIVITY OK
+INTEGRITY RESTORE     OK
+PASS (0 failure(s))
+```
+
+**Reproduced twice** — both runs clean. So the vision path is deterministic, the gate is sensitive,
+and restore is exact, with the output-priming discipline in place.
+
+**Consequence for the runtime**: any session that re-submits into the same output buffers must
+re-prime and flush them each time. Reusing a buffer without priming is not safe even when the
+tensor itself is fully overwritten.
