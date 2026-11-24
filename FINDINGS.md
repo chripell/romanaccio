@@ -3091,6 +3091,15 @@ The offending tensors are the **C2PSA attention** reshapes `[1, 2, 400, 32]`
 (`/model.10/m/m.0/attn/Transpose_output_0`, `/model.22/m.0/m.0.1/attn/Transpose_output_0`).
 `--mapper-opt=0/1` does not help. **YOLOv8 has no C2PSA and does not hit this.**
 
+**The attention tiling failure is itself resolution-dependent.** Re-running the same head-cut
+YOLO26n trunk at **416** (attention becomes 13×13 = 169 positions, not 400) gets **past** the tiling
+check and fails later instead:
+`MemoryAllocator.cc:212 Check failed: type != ENGINE_TYPE_ENUMS::NONE_TYPE` inside
+`SramAllocatePass → calculate_runtime_frames()` — i.e. an op reaches memory allocation with **no
+engine assigned**. `--log-level=info --log-std` does not name the offending op. So YOLO26 has a
+**second, distinct** blocker beyond tiling, still unresolved; YOLOv8's trunk at 416 compiles and
+runs (§53.6). Isolating that unmapped op is the next step for YOLO26 specifically.
+
 ### 53.4 Cutting the head works — and the nano model is NOT dispatch-bound
 
 `cut_graph.py --cut-before /model.22/` on yolov8n: 167 live nodes, 3 feature-map outputs
