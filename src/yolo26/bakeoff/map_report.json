@@ -1,0 +1,28 @@
+{
+  "n_images": 100,
+  "missing_images": [],
+  "board": {
+    "label": "board (NPU trunk + CPU head, FP16)",
+    "n_det": 11759,
+    "mAP": 0.3426469723821447,
+    "mAP50": 0.49849477302126255,
+    "mAP75": 0.3641622097439548,
+    "mAP_small": 0.12987937941788003,
+    "mAP_medium": 0.39364492027033643,
+    "mAP_large": 0.5678757943445629,
+    "summary": "Running per image evaluation...\nEvaluate annotation type *bbox*\nDONE (t=0.48s).\nAccumulating evaluation results...\nDONE (t=0.21s).\n Average Precision  (AP) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.343\n Average Precision  (AP) @[ IoU=0.50      | area=   all | maxDets=100 ] = 0.498\n Average Precision  (AP) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.364\n Average Precision  (AP) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.130\n Average Precision  (AP) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.394\n Average Precision  (AP) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.568\n Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=  1 ] = 0.281\n Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets= 10 ] = 0.424\n Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.449\n Average Recall     (AR) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.167\n Average Recall     (AR) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.529\n Average Recall     (AR) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.710\n"
+  },
+  "reference": {
+    "label": "reference (FP32 ONNX, same inputs)",
+    "n_det": 12102,
+    "mAP": 0.3421456799883131,
+    "mAP50": 0.48058091333825664,
+    "mAP75": 0.36467355478325814,
+    "mAP_small": 0.13172652011090946,
+    "mAP_medium": 0.41532966780285013,
+    "mAP_large": 0.571710448872638,
+    "summary": "Running per image evaluation...\nEvaluate annotation type *bbox*\nDONE (t=0.49s).\nAccumulating evaluation results...\nDONE (t=0.21s).\n Average Precision  (AP) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.342\n Average Precision  (AP) @[ IoU=0.50      | area=   all | maxDets=100 ] = 0.481\n Average Precision  (AP) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.365\n Average Precision  (AP) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.132\n Average Precision  (AP) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.415\n Average Precision  (AP) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.572\n Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=  1 ] = 0.277\n Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets= 10 ] = 0.428\n Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.454\n Average Recall     (AR) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.177\n Average Recall     (AR) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.555\n Average Recall     (AR) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.711\n"
+  },
+  "mAP_drop": -0.0005012923938316205,
+  "gate_drop_lt_1.0": true
+}

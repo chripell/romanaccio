@@ -4350,3 +4350,40 @@ comparison, or `vision_head_check` against its own golden file):
 **Lesson, and it is the expensive kind**: a gate that compares a thing to itself always passes. The
 existing DETERMINISM/SENSITIVITY/RESTORE gate would not have caught this because it compares
 in-memory buffers, not the golden file path. Path-identity checks belong in every comparison tool.
+
+## 60. Phase F — task accuracy: no measurable mAP degradation on 100 COCO val images
+
+Full pipeline (`vision_session --head`, NPU trunk + CPU head, FP16 416) against the FP32 ONNX
+reference on **identical preprocessed inputs**, 100-image evenly-spaced COCO `val2017` subset,
+scored with `pycocotools` against real annotations.
+
+| system | mAP50-95 | mAP50 | mAP75 | detections |
+| :--- | ---: | ---: | ---: | ---: |
+| reference (FP32 ONNX) | **34.21** | 48.06 | 36.47 | 12,102 |
+| **board (NPU trunk + CPU head, FP16)** | **34.26** | 49.85 | 36.42 | 11,759 |
+
+**mAP drop = −0.05 points** — i.e. no measurable degradation. Gate is drop < 1.0: **PASS**.
+The board is nominally 0.05 higher, which is **not** an improvement claim: FP16 rounding perturbs
+scores enough to change which boxes survive NMS, so small differences in both directions are
+expected noise. mAP50 differs by +1.8 for the same reason.
+
+Absolute mAP 34.2 at **416** is plausible for yolov8n (published 37.3 is at 640); this is a sanity
+check, not a like-for-like comparison.
+
+### 60.1 Two asymmetries caught before the number was trusted
+
+1. **Category ids.** COCO ids are non-contiguous (1…90 with gaps). `class_index + 1` is wrong;
+   `prep_coco_subset.py` now emits `class_to_category` from the annotations' sorted category list and
+   both sets map through it. Caught while writing the script, before any scoring.
+2. **Reference had no NMS.** The reference set was raw anchors above 0.001 (34,557 boxes) while the
+   board applied NMS (11,759). COCOeval caps at 100 detections/image, so duplicates crowded out true
+   positives and the first scoring showed the board **11.5 points BETTER than its own FP32
+   reference** — an impossible direction that exposed the asymmetry. Applying the same class-wise
+   greedy NMS at IoU 0.65 to the reference (34,557 → 12,102) gave the table above.
+
+Also added `--conf/--iou` to `vision_session`: the 0.25 display default truncates the
+precision-recall curve and must not be used for mAP. The subset runner defaults to conf 0.001,
+iou 0.65.
+
+**Scope**: 100 images, one resolution (416), FP16, yolov8n. Not the full 5,000-image val set, not
+YOLO26, not INT8. The gate is met for this configuration.

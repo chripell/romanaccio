@@ -39,7 +39,7 @@ python -m pip install -q --upgrade pip
 echo "== torch + torchvision ($CUDA) =="
 python -m pip install -q torch torchvision --index-url "https://download.pytorch.org/whl/$CUDA"
 echo "== ultralytics + onnx =="
-python -m pip install -q ultralytics onnx onnxruntime opencv-python-headless
+python -m pip install -q ultralytics onnx onnxruntime opencv-python-headless pycocotools
 
 python - <<'PY'
 import sys, torch, torchvision, ultralytics, onnx
