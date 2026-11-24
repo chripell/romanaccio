@@ -28,6 +28,9 @@ def main() -> int:
     p.add_argument("--layers", type=int, default=2)
     p.add_argument("--seed", type=int, default=11)
     p.add_argument("--silu", action="store_true", help="insert Sigmoid+Mul between convs")
+    p.add_argument("--last-1x1", action="store_true",
+                   help="make the final conv 1x1 (no pad), matching the YOLO head branch "
+                        "pattern 3x3,3x3,1x1 which fails on the NPU while all-3x3 passes")
     p.add_argument("--out-dir", type=Path, default=Path("."))
     args = p.parse_args()
 
@@ -41,12 +44,14 @@ def main() -> int:
     nodes, inits = [], []
     cur = "x"
     for i in range(L):
-        w = (rng.standard_normal((C, C, 3, 3)) * 0.05).astype(np.float32)
+        k = 1 if (args.last_1x1 and i == L - 1) else 3
+        pad = k // 2
+        w = (rng.standard_normal((C, C, k, k)) * 0.05).astype(np.float32)
         wn = f"w{i}"
         inits.append(numpy_helper.from_array(w, name=wn))
         out = f"c{i}"
-        nodes.append(helper.make_node("Conv", [cur, wn], [out], kernel_shape=[3, 3],
-                                      strides=[1, 1], pads=[1, 1, 1, 1], name=f"conv{i}"))
+        nodes.append(helper.make_node("Conv", [cur, wn], [out], kernel_shape=[k, k],
+                                      strides=[1, 1], pads=[pad] * 4, name=f"conv{i}"))
         cur = out
         if args.silu and i < L - 1:
             nodes.append(helper.make_node("Sigmoid", [cur], [cur + "_s"], name=f"sig{i}"))
@@ -59,7 +64,7 @@ def main() -> int:
     onnx.checker.check_model(m)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    tag = f"chain{L}" + ("_silu" if args.silu else "")
+    tag = f"chain{L}" + ("_silu" if args.silu else "") + ("_l1" if args.last_1x1 else "")
     path = args.out_dir / f"{tag}_c{C}_hw{H}.onnx"
     onnx.save(m, str(path))
     meta = {"onnx": str(path), "layers": L, "channels": C, "hw": H, "silu": args.silu,

@@ -4238,3 +4238,39 @@ adjacent pair breaks. That is a two-build bisect, not an open-ended search.
 
 **Status unchanged**: the NPU head is **not adopted**; the optimised CPU head (§58.3, 0.414 s,
 box 1.71e-14 / cls 7.59e-12) remains the correct path, and end-to-end detection is ~2.4 FPS.
+
+### 58.6 ROOT CAUSE of the head-on-NPU failure: activation magnitude, not op or layout
+
+Bisected the failing `cv2.0` branch exhaustively. **Every structural suspect cleared**:
+
+| probe | result |
+| :--- | :--- |
+| 1×1 conv alone (random weights) | distance 0 — PASS |
+| stage 0 alone, **real** weights | −2.22e-16 — PASS |
+| stage 1 alone, real weights | 0 — PASS |
+| **stages 0+1** together, real weights | **0 — PASS** |
+| **stages 1+2** together, real weights | **0 — PASS** |
+| 3-conv chain, 2 SiLUs, random weights | 0 — PASS |
+| 3-conv chain **3×3,3×3,1×1** + 2 SiLUs, random weights | −2.22e-16 — PASS |
+| **all 3 stages, real weights** | **0.80308 — FAIL** |
+| **all 3 stages, real weights × 0.1** | **0.0000e+00 — PASS** |
+
+The last two rows are the answer. Same graph, same ops, same layout — only the **weight scale**
+differs. Unscaled, the branch's output spans **−5.83 … 21.56** (rms 2.90); scaled ×0.1 it spans
+**−0.133 … 0.317**, and the NPU becomes **bit-exact**.
+
+**So the NPU's FP16 path loses accuracy at larger activation magnitudes.** The trunk's feature maps
+top out around 4.6 (§56) and verify at 1.8e-03…1.0e-02; the head branches reach ~21.6 and collapse to
+0.80. This is a magnitude-dependent numeric limitation (accumulator range/precision in the FP16
+path), **not** a kernel-size, SiLU-count, stage-count, weight-provenance or layout defect — each of
+those was tested and cleared individually.
+
+**Consequences**:
+- The head stays on the CPU (§58.3). Its convs cannot simply be moved to the NPU as-is.
+- A future NPU head would need **activation-range management** — per-branch weight rescaling with a
+  compensating scale on the host, or an INT8/W16A16 build with calibrated boundaries. Rescaling is
+  attractive because the ×0.1 build is already bit-exact; the host would multiply the branch output
+  by 10 before DFL. **Not implemented or verified end-to-end yet** — recorded as the concrete next
+  step, not a claim.
+- Any future vision graph with activations above roughly the trunk's range should be checked for
+  this before trusting it, regardless of how clean the compile looks.
