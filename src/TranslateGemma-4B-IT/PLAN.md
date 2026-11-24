@@ -5,9 +5,12 @@
 > [`google/translategemma-4b-it`](https://huggingface.co/google/translategemma-4b-it) SafeTensors.
 > **Silicon**: `roma` (DeepComputing FML13V03), dual EIC7702 NPU, 8× SiFive P550 @ 1.4 GHz,
 > MMZ **11.0 GiB/die** (22 GiB total; 27 GiB reconfiguration is possible — `findings/VRAM_RECONFIGURATION.md`).
-> **Status**: **PLAN ONLY — nothing built, nothing measured.** Every number below is either a
-> measurement transferred from `LFM3-1.7B` / `LFM2.5-8B-A1B` on this same board, or arithmetic
-> from a config that is **not yet the target model's own** (see §2.1).
+> **Status (2026-11-24)**: **No NPU code built yet.** Two things are now measured rather than
+> assumed: (a) the **target checkpoint itself** — the user cloned `google/translategemma-4b-it` to
+> the reference GPU box, so §2 is read from the real weights, not a proxy; and (b) the **Phase A-1
+> bake-off harness**, which runs end to end on the RTX 3090 against the live board systems.
+> Throughput figures remain transferred from `LFM3-1.7B` / `LFM2.5-8B-A1B` on this same board and
+> are labelled as such — no TranslateGemma token has ever run on the NPU.
 > **Reference plans**: [`../LFM2.5-8B-A1B/PLAN.md`](../LFM2.5-8B-A1B/PLAN.md) (structure and gates),
 > [`../LFM3/PLAN.md`](../LFM3/PLAN.md) (dense-model lessons).
 > **Errata that govern this port**: [`../../findings/HARDWARE_BUGS.md`](../../findings/HARDWARE_BUGS.md) HW-01…HW-07.
@@ -22,7 +25,7 @@ quietly edited, because each one changes a design decision:
 
 | Previous claim | Reality | Consequence |
 | :--- | :--- | :--- |
-| 32 layers, 16 Q heads, 8 KV heads, vocab 256,000 | Gemma-3-4B text config: **34 layers, 8 Q heads, 4 KV heads, vocab 262,208** (§2.1) | Layer split, QKV geometry, KV sizing and LM-head slicing all change |
+| 32 layers, 16 Q heads, 8 KV heads, vocab 256,000 | **Measured from the target checkpoint**: 34 layers, 8 Q heads, 4 KV heads, vocab 262,208 (§2.1) | Layer split, QKV geometry, KV sizing and LM-head slicing all change |
 | No sliding-window attention | **29 of 34 layers are SWA (window 1024), 5 global**, `sliding_window_pattern = 6` | Without this, attention is simply wrong; with it, KV is ~4× cheaper than assumed |
 | "INT8 per-channel / symmetric" for the whole model | The published `.task` is **INT8 weights + float activations** (weight-only) | Do **not** quantize activations to INT8 — see §5, this is the single biggest accuracy decision |
 | 5.0–9.0 tok/s, 3.5–6.0 s per sentence | Calibrated from two models on this board: **~4 tok/s**, **~12 s per 40-token sentence** (§1.2) | Sets expectations and the acceptance gate |
@@ -79,70 +82,118 @@ $$\text{TranslateGemma-4B decode} \approx \frac{15.4\text{ GB/s}}{3.88\text{ GB/
 | Decode, `PP=2` baseline | **3.5 – 4.2 tok/s** | 15.4 GB/s ÷ 3.88 GB/token |
 | Decode, hybrid `TP=2` (§50) | **5.0 – 6.5 tok/s** *(target, unmeasured)* | MLP + LM head are ~85% of bytes and can aggregate; small ops must stay single-die (HW-05) |
 | Prefill, `T=8` batched | **24 – 31 tok/s** | LFM3 measured 55.5–72.1 tok/s at 1.71 GB/token, scaled by 2.3× bytes |
-| 40-token sentence, 60-token source | **~12 – 14 s** | ~2.2 s prefill + ~10 s decode |
+| 40-token sentence, 60-token source | **~12 – 14 s** | ~2.2 s prefill + ~10 s decode — **Latin only, see below** |
+| Non-Latin sentence (lo/km/hy/am) | **~20 – 28 s** | measured 1.9–3.1× the tokens/sentence of English (Phase F.2) |
 | Weight footprint (INT8) | **~3.88 GB total**, ~1.94 GB/die | §2.2 |
 | KV at 8K context | **~290 MB** (FP16) / ~150 MB (INT8) | §3.3 — SWA makes this small |
 
 **These are projections, not results.** The gate in Phase E is a measurement, and if it lands
 below 3.0 tok/s the hybrid `TP=2` work moves from optional to required.
 
+**Per-script latency is not a detail.** tok/s is roughly script-independent, but *tokens per
+sentence* is not: measured on FLORES, Lao/Khmer/Armenian sentences carry ~3× the tokens of English
+ones (Phase F.2). Any user-facing latency promise, UI timeout, or batch ETA must be computed from
+the target language's measured token count, not from a single Latin-derived constant.
+
 ---
 
-## 2. Architecture — Verified, Proxy, and Unknown
+## 2. Architecture — Measured from the Target Checkpoint
 
 ### 2.1 Provenance of every number (read this before trusting the table)
 
-- The target repos are **gated** (Gemma licence). `google/translategemma-4b-it/raw/main/config.json`
-  returns **HTTP 401** without an accepted licence and a token. This is a hard prerequisite (§6, Phase A0).
-- The architecture below is therefore taken from a **public Gemma-3-4B mirror**
-  (`unsloth/gemma-3-4b-it/config.json`, fetched 2026-11-24), on the basis that TranslateGemma-4B is a
-  Gemma-3-4B fine-tune. **A fine-tune can change vocab size and special tokens.** Every row marked
-  *(proxy)* must be re-read from the target's own `config.json` in Phase A before any export.
-- Verified directly from the LiteRT model card: the artifact is `translategemma-4b-it-int8-web.task`,
-  **3.9 GB**, described as *"int8 weights and float activations"*, targeted at MediaPipe Web, with
-  reference benchmarks run at **KV cache size 1280**.
+**Status changed 2026-11-24: the target checkpoint is now available and every row below is measured,
+not proxy.** The gate that made this section speculative is cleared.
+
+- The user cloned the real repo to the reference GPU box: `inukai@192.168.1.157:~/git/translategemma-4b-it`
+  (HF `google/translategemma-4b-it`, commit `10042cb`). Both safetensors shards are real payloads,
+  not LFS pointers: 4,961,251,752 + 3,639,026,128 bytes.
+- Every number here is reproducible with
+  [`bakeoff/inspect_model.py`](bakeoff/inspect_model.py) → `model_facts.json`:
+  ```bash
+  python bakeoff/inspect_model.py --model ~/git/translategemma-4b-it --out model_facts.json
+  ```
+  It parses the safetensors headers directly (no torch needed) and probes the chat template.
+- **The proxy was right on every architectural row.** That is a useful result, not a wasted step:
+  the Gemma-3-4B mirror was a sound stand-in. What the proxy could *not* tell us — tied embeddings,
+  the surviving vision tower, and the prompt contract — is now settled below.
+- Still from the LiteRT model card (unchanged, and still the Phase A0 export candidate):
+  `translategemma-4b-it-int8-web.task`, **3.9 GB**, *"int8 weights and float activations"*,
+  reference benchmarks at **KV cache size 1280**.
 
 | Parameter | Value | Source | Hardware consequence |
 | :--- | :--- | :--- | :--- |
-| `model_type` | `gemma3_text` | proxy | Decoder-only; vision tower must be confirmed absent (§2.3) |
-| `num_hidden_layers` | **34** | proxy | Split 17/17 across dies |
-| `hidden_size` | 2560 | proxy | 10 × 256 — clean CMAC alignment |
-| `intermediate_size` | 10240 | proxy | 40 × 256; GeGLU gate/up `2560→10240`, down `10240→2560` |
-| `num_attention_heads` | **8** | proxy | Q dim = 8 × 256 = **2048**, not 4096 |
-| `num_key_value_heads` | **4** | proxy | KV dim = 4 × 256 = **1024**; GQA 2:1 |
-| `head_dim` | 256 | proxy | `query_pre_attn_scalar = 256` → scale 1/16 |
-| `sliding_window` / `pattern` | **1024 / 6** | proxy | **29 SWA + 5 global** (global at layer idx 5, 11, 17, 23, 29) |
-| `rope_theta` (global) | 1e6, `rope_scaling` linear ×8 | proxy | 131072 max position |
-| `rope_local_base_freq` (SWA) | 1e4 | proxy | Two RoPE tables, selected per layer |
-| `attn_logit_softcapping` | **null** | proxy | **Gemma-3 removed soft-capping** — do not port the Gemma-2 tanh caps |
-| `final_logit_softcapping` | **null** | proxy | No output cap either |
-| `hidden_activation` | `gelu_pytorch_tanh` | proxy | **GeGLU**, not SwiGLU (§5.3) |
-| `rms_norm_eps` | 1e-6 | proxy | Gemma norm is `(1 + γ) · x / RMS(x)` — fold the `+1` at export |
-| `vocab_size` | **262208** | proxy | **Not** a multiple of 256 → LM-head slicing needs padding (§4.2) |
-| `max_position_embeddings` | 131072 | proxy | Compile KV for a chosen budget, not 128K (§3.3) |
-| QK-norm (`q_norm`/`k_norm`) | expected present | **unverified** | Gemma-3 applies RMSNorm per head before RoPE; confirm in `modeling_gemma3.py` |
-| `tie_word_embeddings` | expected true | **unverified** | Decides whether the LM head reuses `embedding.bin` |
-| Chat template / language list | `<start_of_turn>` … `<end_of_turn>` | **unverified** | TranslateGemma uses a task-specific prompt; read it from the repo, do not invent it |
+| `architectures` | `Gemma3ForConditionalGeneration` | **measured** | Multimodal wrapper, **not** a plain causal LM (§2.3) |
+| `model_type` | `gemma3` / text `gemma3_text` | **measured** | Load with `AutoModelForImageTextToText`; `AutoModelForCausalLM` rejects this config |
+| `num_hidden_layers` | **34** | **measured** | Split 17/17 across dies |
+| `hidden_size` | 2560 | **measured** | 10 × 256 — clean CMAC alignment |
+| `intermediate_size` | 10240 | **measured** | 40 × 256; GeGLU gate/up `2560→10240`, down `10240→2560` |
+| `num_attention_heads` | **8** | **measured** | Q dim = 8 × 256 = **2048**, not 4096 |
+| `num_key_value_heads` | **4** | **measured** | KV dim = 4 × 256 = **1024**; GQA 2:1 |
+| `head_dim` | 256 | **measured** | `query_pre_attn_scalar = 256` → scale 1/16 |
+| `sliding_window` / `pattern` | **1024 / 6** | **measured** | `layer_types` counted: **29 sliding + 5 full** |
+| `rope_theta` (global) | 1e6, linear factor **8.0** | **measured** | `rope_parameters.full_attention`; 131072 max position |
+| `rope_local_base_freq` (SWA) | 1e4 | **measured** | Two RoPE tables, selected per layer |
+| `attn_logit_softcapping` | **null** | **measured** | **Gemma-3 removed soft-capping** — do not port the Gemma-2 tanh caps |
+| `final_logit_softcapping` | **null** | **measured** | No output cap either |
+| `hidden_activation` | `gelu_pytorch_tanh` | **measured** | **GeGLU**, not SwiGLU (§5.3) |
+| `rms_norm_eps` | 1e-6 | **measured** | Gemma norm is `(1 + γ) · x / RMS(x)` — fold the `+1` at export |
+| `vocab_size` | **262208** | **measured** | **Not** a multiple of 256 → LM-head slicing needs padding (§4.2) |
+| `max_position_embeddings` | 131072 | **measured** | Compile KV for a chosen budget, not 128K (§3.3) |
+| QK-norm (`q_norm`/`k_norm`) | **present** | **measured** | `self_attn.{q,k}_norm.weight` exist per layer; RMSNorm per head before RoPE |
+| `tie_word_embeddings` | **tied (confirmed)** | **measured** | **No `lm_head.weight` in the checkpoint**; only `embed_tokens [262208, 2560]`. LM head reuses `embedding.bin` |
+| Attention biases | **absent in the text tower** | **measured** | 13 tensors/layer, all `.weight`. The `q/k/v_proj.bias` in the file belong to SigLIP — do not fuse them |
+| Tokenizer | `GemmaTokenizer`, len **262145** | **measured** | 63 unused pad slots below `vocab_size` 262208; slice arithmetic must use 262208 |
+| EOS | `[1, 106]` (`<eos>`, `<end_of_turn>`) | **measured** | Stop on **both**; `generation_config.json` |
+| Sampling default | `do_sample=true, top_k=64, top_p=0.95` | **measured** | Must be overridden to greedy for reproducible comparison |
+| Chat template | structured content **required** | **measured** | See §2.4 — a plain string raises `TemplateError` |
 
-### 2.2 Parameter budget (arithmetic from the proxy config — recheck in Phase A)
+### 2.2 Parameter budget — measured from the safetensors headers
 
-| Component | Params |
-| :--- | ---: |
-| Attention / layer: q 2560×2048 + k 2560×1024 + v 2560×1024 + o 2048×2560 | 15.73 M |
-| GeGLU / layer: gate + up + down, each 2560×10240 | 78.64 M |
-| Norms / layer (~5 × 2560) | ~0.013 M |
-| **× 34 layers** | **3.21 B** |
-| Tied embedding / LM head: 262208 × 2560 | 0.671 B |
-| **Total** | **~3.88 B** |
+| Component | Params | BF16 size |
+| :--- | ---: | ---: |
+| `language_model.*` (34 layers + tied embedding) | **3.880 B** | 7.228 GiB |
+| `vision_tower.*` (SigLIP, 27 layers) | **0.417 B** | 0.776 GiB |
+| `multi_modal_projector.*` | 0.003 B | 0.005 GiB |
+| **Total checkpoint** | **~4.30 B** | ~8.01 GiB |
 
-INT8 weights ≈ **3.88 GB**; per die ≈ **1.94 GB**. Embedding lookup stays on the host (mmap), but the
-**LM head still streams 0.67 GB per token** — it is not free just because the table is shared.
+The earlier ~3.88 B arithmetic estimate for the text tower was exact. INT8 text weights ≈ **3.88 GB**;
+per die ≈ **1.94 GB**. Embedding lookup stays on the host (mmap), but the **LM head still streams
+0.67 GB per token** — tied does not mean free.
 
-### 2.3 Vision tower
+### 2.3 Vision tower — present, and must be dropped
 
-Gemma-3-4B ships a SigLIP tower (27 layers, hidden 1152, ~0.4 B params). TranslateGemma is text-only.
-**Confirm whether the checkpoint still contains `vision_tower.*` / `multi_modal_projector.*` and skip
-them** — carrying them would waste ~0.4 GB of MMZ and confuse the layer index mapping.
+**Confirmed present**, contrary to the earlier "TranslateGemma is text-only" assumption. The
+checkpoint ships the full Gemma-3 multimodal wrapper:
+
+- `vision_tower`: SigLIP, 27 layers, hidden 1152, intermediate 4304, image 896, patch 14 → **0.417 B
+  params / 0.776 GiB BF16**.
+- `multi_modal_projector`: 2 tensors, plus `image_token_index` 262144, `mm_tokens_per_image` 256,
+  `boi/eoi_token_index` 255999/256000.
+
+Translation never exercises it. **Skip both at export**: carrying them wastes ~0.78 GiB of MMZ and
+shifts the layer index mapping. Note the tensor-name trap this creates: both towers have a
+`.layers.0.`, so an exporter that matches on that substring alone will silently pick up SigLIP
+weights. Scope to `language_model.model.layers.N.`.
+
+### 2.4 Prompt contract — measured, and load-bearing
+
+TranslateGemma's `chat_template.jinja` **rejects plain string content**. It requires exactly one
+structured item:
+
+```python
+{"role": "user", "content": [{"type": "text", "source_lang_code": "en",
+                              "target_lang_code": "de", "text": "..."}]}
+```
+
+Verified by probe on all four bake-off pairs: plain string → `TemplateError` 4/4; structured → OK 4/4.
+Bare codes (`en`, `de`, `fr`, `zh`, `cs`) resolve; the template maps `_`→`-` and looks up a language
+*name*, emitting "You are a professional English (en) to German (de) translator…". The port must
+reproduce this prompt byte-for-byte or the fine-tune's behaviour will not transfer.
+
+**This is not a cosmetic detail.** In a 4-sentence smoke run, prompting the board's LFM3-1.7B with
+bare codes ("from en to de") made it answer in **Dutch** — BLEU **0.37**. Spelling out full language
+names, as TranslateGemma's own template does, took the same model to BLEU **30.23** on the same four
+sentences. Any bake-off number obtained with a lazy prompt measures the prompt, not the model.
 
 ---
 
@@ -332,9 +383,10 @@ does not block it.
 - **References, not the gated model**: score against **human references** from a public test set —
   FLORES-200 devtest (CC-BY-SA, 200 languages) or a WMT test set. This measures absolute translation
   quality, which is the question that matters; agreement with TranslateGemma would not.
-- **Systems under test**, both already deployed on `roma` with OpenAI endpoints:
-  `LFM2.5-8B-A1B` (`:8089`, 11–12 tok/s) and `LFM3-1.7B` (`:8088`, 8.96 tok/s), prompted for
-  translation with the same instruction wording.
+- **Systems under test**, both already deployed on `roma`: `LFM2.5-8B-A1B` and `LFM3-1.7B`,
+  prompted for translation with the same instruction wording. **Reach them through the OpenAI
+  gateway (`:8000`), not the engine ports** — `:8088`/`:8089` speak JSON-lines and will not answer
+  `/v1/chat/completions`. `bakeoff/start_board_gateway.sh` brings up the whole chain.
 - **Sample**: ~20–50 sentences per pair across ≥4 pairs, deliberately including a mid/low-resource
   pair — that is where a dedicated MT model should earn its keep, and where a general model is
   most likely to fail.
@@ -343,14 +395,18 @@ does not block it.
   (`Unbabel/wmt22-comet-da`, public) only if BLEU is ambiguous — a ~2 GB download, so a second step.
 - **Comparison bar — run the reference locally, do not quote published numbers.** Cross-paper BLEU
   is not comparable (test set, split, detokenization and scoring signature must all match), so the
-  reference runs on a **CUDA box (RTX 3090, 24 GB)** in bf16 under the identical protocol:
-  `google/translategemma-4b-it` if the licence is accepted, else `unsloth/gemma-3-4b-it` (same base,
-  ungated) plus `facebook/nllb-200-distilled-600M` as a dedicated-MT yardstick. bf16 avoids adding a
+  reference runs on a **CUDA box (RTX 3090, 24 GB)** in bf16 under the identical protocol. The user
+  supplied `inukai@192.168.1.157` and cloned the real `google/translategemma-4b-it` there, so the
+  actual target runs as the reference — no ungated stand-in needed.
+  `facebook/nllb-200-distilled-600M` is the dedicated-MT yardstick. bf16 avoids adding a
   quantization confound to the reference side.
-- **Harness**: [`bakeoff/`](bakeoff/) — `run_bakeoff.py` (hf + openai backends, one scorer, recorded
-  protocol), `make_sample.py` (FLORES-200 → JSONL), `systems.example.json`, and `bakeoff/README.md`
-  with the full setup for the GPU box. `--self-test` is a negative control and must pass first
-  (verified: perfect 100.00 / garbled 5.24 / empty 0.00 BLEU).
+- **Harness**: [`bakeoff/`](bakeoff/) — `reproduce.sh` runs the whole thing; individually,
+  `setup_gpu_box.sh` (venv + GPU smoke test), `fetch_flores.py` (data + SHA-256 manifest),
+  `make_sample.py` (FLORES-200 → JSONL), `inspect_model.py` (measured model facts),
+  `start_board_gateway.sh` (board chain, run on the dev host), and `run_bakeoff.py` (hf + openai
+  backends, one scorer, recorded protocol). `systems.bakeoff.json` pins the run.
+  `--self-test` is a negative control and must pass first
+  (verified on the 3090: perfect 100.00 / garbled 5.24 / empty 0.00 BLEU).
 - **Known confound, recorded not hidden**: the board systems are quantized INT8/INT16 while the
   reference is bf16. That is the correct *product* comparison, but it is not architecture-only.
 - **Also record wall-clock per sentence** for each system, so the quality delta is weighed against
@@ -361,30 +417,100 @@ the pairs we care about. If they are close, **stop** — the honest outcome is t
 translates well enough at 3× the speed, and the plan stays as reference. Write the result into this
 file either way, including the negative result.
 
-### Phase A0 — Access (blocker, needs the user; only if A-1 says proceed)
-- [ ] Accept the Gemma licence on HF for `google/translategemma-4b-it` **and**
-      `litert-community/TranslateGemma-4B-IT`; both are gated (confirmed: raw config → **401**).
-- [ ] Confirm an HF token is available to the download tooling.
+#### A-1 RESULT — executed 2026-11-24, 120 samples, 0 errors on every system
+
+Run: FLORES-200 devtest, 30 sentences/pair, evenly spaced (stride 33.73 of 1012), greedy everywhere,
+sacrebleu 2.6.0. Reference in bf16 on the RTX 3090; board systems INT8/INT16 on `roma` through the
+OpenAI gateway. Evidence: [`bakeoff/results/`](bakeoff/results/) (`report.md`, `report.json`,
+`hypotheses.json`). Reproduce with `bakeoff/reproduce.sh`.
+
+| pair | TranslateGemma-4B (bf16, 3090) | NLLB-600M (bf16, 3090) | LFM3-1.7B (roma) | LFM2.5-8B-A1B (roma) |
+| :--- | ---: | ---: | ---: | ---: |
+| en-de | 28.84 | 33.01 | **34.39** | 32.28 |
+| en-fr | 36.00 | **38.45** | 30.04 | 34.40 |
+| en-zh | **34.24** | 20.57 | 26.74 | 17.32 |
+| en-cs | **21.50** | 21.66 | 4.82 | 2.92 |
+| s/sentence | 0.30 | 0.05 | 5.43 | 6.14 |
+
+(BLEU. **chrF confirms the large gaps but reorders the close ones** — on en-fr it puts
+TranslateGemma first (63.45 vs NLLB 62.48) where BLEU puts NLLB first, and on en-zh it ranks LFM2.5
+above NLLB. Treat the sub-2-point orderings as unresolved; see `report.md` for both metrics.)
+
+**The answer is pair-dependent, not a single verdict:**
+
+- **en-de / en-fr: the board is already competitive.** LFM3 *beats* TranslateGemma on en-de by
+  5.6 BLEU (34.39 vs 28.84) and edges NLLB by 1.4 (within noise). On en-fr LFM2.5 is within noise
+  of TranslateGemma (34.40 vs 36.00, −1.6), though both board models trail NLLB by 4–8. Porting a
+  ~3× slower model for these pairs buys little or nothing.
+- **en-zh: material gap.** 34.24 vs 26.74 (LFM3) / 17.32 (LFM2.5) — 7.5 to 16.9 BLEU.
+- **en-cs: the board collapses.** 21.50 vs **4.82 / 2.92**. This is not a scoring artifact — the
+  hypotheses were read. LFM3 emits malformed Czech (`4 měsícových malých myšů`, `nejsou diabety`,
+  `u policích`, `Turke`); LFM2.5 emits near-gibberish with encoding damage
+  (`ek mamy muzy, které do návodu nezaříčené`). TranslateGemma and NLLB are fluent. Exactly the
+  mid-resource failure the plan predicted.
+
+**Two harness bugs found and fixed before these numbers were trusted** (both would have produced
+confidently wrong conclusions):
+
+1. **Prompt language codes.** With "from en to de", LFM3 answered in **Dutch**: BLEU **0.37**.
+   Full language names took it to **30.23** on the same 4 sentences (§2.4). The final en-de score
+   of 34.39 is the honest one.
+2. **Wrong port.** `systems.example.json` pointed the OpenAI backend at `:8088`/`:8089`, which are
+   JSON-lines engines. Corrected to the `:8000` gateway.
+
+**Confound, recorded not hidden**: reference is bf16 on a 3090, board is quantized on the NPU. This
+is the correct *product* comparison. The `s/sentence` column is **not** the port projection — a
+TranslateGemma port to this board is estimated at ~12 s per 40-token sentence (§1.2), i.e. slower
+than either board system, not faster.
+
+**Decision**: the gate is **conditionally passed** — proceed only if Czech-class mid-resource
+languages or Chinese are in scope. For Western-European translation the honest answer is **stop**.
+Which languages matter is a product question for the user, not something to assume.
+
+### Phase A0 — Access (partly cleared 2026-11-24)
+- [x] **HF safetensors checkpoint obtained.** The user cloned `google/translategemma-4b-it` to
+      `inukai@192.168.1.157:~/git/translategemma-4b-it` (commit `10042cb`, both shards real payloads).
+      The PyTorch path is no longer blocked.
+- [ ] Accept the licence for `litert-community/TranslateGemma-4B-IT` — the **LiteRT `.task` is still
+      gated** and is a separate download. Only needed if Phase B chooses the pre-quantized route
+      (§5.1) instead of quantizing the safetensors ourselves.
+- [ ] Confirm an HF token is available to the download tooling (only for the LiteRT artifact).
 
 ### Phase A — Architecture validation & golden oracle (host only)
-- [ ] Read the **target's own** `config.json`; diff every row of §2.1 against the proxy. Record
-      differences in this file before writing any exporter.
-- [ ] Confirm: vision tower present/absent, `tie_word_embeddings`, QK-norm, exact vocab, special
-      tokens, and the **TranslateGemma prompt template** (do not invent one).
-- [ ] `inspect_translategemma.py`: parameter census, layer-type schedule (29 SWA / 5 global),
-      per-tensor shapes.
+- [x] Read the **target's own** `config.json` and diff every row of §2.1 against the proxy.
+      **Result: no architectural differences**; all rows now measured. See §2.1.
+- [x] Confirm vision tower (**present**, 0.417 B — drop it), `tie_word_embeddings` (**tied**, no
+      `lm_head.weight`), QK-norm (**present**), exact vocab (**262208**, tokenizer len 262145),
+      special tokens (EOS `[1, 106]`), and the prompt template (**structured content required**, §2.4).
+- [x] Parameter census, layer-type schedule (**29 SWA / 5 global** counted from `layer_types`),
+      per-tensor shapes — done by [`bakeoff/inspect_model.py`](bakeoff/inspect_model.py) →
+      `model_facts.json`, rather than a separate `inspect_translategemma.py`.
 - [ ] `inspect_and_golden.py`: PyTorch FP32 forward on a fixed translation prompt; save
       `golden_ref.bin` with per-layer hidden states, final logits and 4 greedy tokens.
 - **Gate**: census matches §2.2 within rounding; golden reproduces across two runs bit-identically.
 
 ### Phase B — Export & compile
+- [ ] **Drop the vision tower at export.** Select `language_model.model.layers.N.*` only. Both
+      towers have a `.layers.0.`, so a substring match on that alone silently exports SigLIP (§2.3).
+      Assert the exported tensor count is **444** = `34 × 13` layer tensors + `embed_tokens` +
+      final `model.norm`, out of 883 in the file (437 SigLIP + 2 projector are dropped).
 - [ ] Export static 4D opset-13 ONNX archetypes (`T=1`, `T=8`) per §4.2; **GeGLU** graph, not SwiGLU.
-- [ ] Extract LiteRT INT8 weights/scales; tile with the proven NVDLA tiler; verify `maxdiff = 0`
-      against a vendor-compiled reference where one exists.
-- [ ] Calibrate activation boundaries on real text (§5.2), held-out eval set.
-- [ ] Compile in the `simulator` container. **Grep every log for `has no graph` and count outputs** —
-      EsAAC exits 0 on failure (HW-07). `-o` is ignored; outputs land in `<cwd>/model_files/`.
-- **Gate**: EsSimulator cosine ≥ 0.999 per archetype vs PyTorch golden; resident count < 55/die.
+      `opset_version=13, dynamo=False, do_constant_folding=True`; no external `.data` (HW-07 SIGSEGV).
+- [ ] **Tied LM head**: there is no `lm_head.weight` (§2.1). Bind the LM-head slices to the *same*
+      `embedding.bin` bytes via `DmaBufferSlice` offsets rather than materialising a second
+      0.67 GB copy — this is the single biggest MMZ saving available in this port.
+- [ ] Fold Gemma's `(1 + γ)` RMSNorm at export; QK-norm is a **separate** per-head RMSNorm before
+      RoPE and must not be folded into the QKV projection.
+- [ ] Weights: prefer **W8A16 from the SafeTensors** (§5.1, revised decision 3). If the LiteRT
+      `.task` is used instead, extract its per-channel INT8 scales and verify `maxdiff = 0` against
+      a vendor-compiled reference where one exists.
+- [ ] Calibrate activation boundaries on real text (§5.2), held-out eval set, **per script** — see
+      Phase F; a Latin-only calibration set will mis-scale CJK/Indic boundaries.
+- [ ] Compile in the `simulator` container via `/ipc` (zero-copy). **Grep every log for
+      `has no graph` and count outputs** — EsAAC exits 0 on failure (HW-07). `-o` is ignored;
+      outputs land in `<cwd>/model_files/`.
+- **Gate**: EsSimulator cosine ≥ 0.999 per archetype vs PyTorch golden; resident count < 55/die;
+      exported tensor census exactly 444.
 
 ### Phase C — Runtime engine
 - [ ] Reuse `src/eswin_runtime` rather than re-implementing: `WorkerPool` (per-die process
@@ -414,27 +540,135 @@ file either way, including the negative result.
       keep small ops single-die (cross-die ioctl lock ≈ 0.35 ms, HW-05).
 - **Gate**: ≥ 3.5 tok/s decode `PP=2`, or ≥ 5.0 tok/s with hybrid `TP=2`; sentence latency recorded.
 
-### Phase F — Product surface
-- [ ] CLI: `--source/--target/--input`, batch file mode, REPL.
-- [ ] Register in `src/LFM3/lfm3_openai_server.py` (the existing gateway already handles cache
-      telemetry, SSE aborts, `502/504` on backend death) rather than writing a new server.
-- [ ] Translation quality check on a held-out WMT/Flores subset — **BLEU/COMET, not perplexity**;
-      this is an MT model and PPL will not tell you whether translations are good.
+### Phase F — Multilingual capability matrix (the "many languages" requirement)
+
+The user's scope is **many languages**, which makes this a first-class phase rather than a final
+sanity check. Two measured facts drive it:
+
+**F.1 — The template accepts 581 language codes; the model was trained on 55.**
+Measured by [`bakeoff/probe_language_coverage.py`](bakeoff/probe_language_coverage.py):
+**581 accepted, 0 rejected**, with a bogus-code negative control correctly rejected. The model card
+says an unsupported code "will raise an error" — in practice it only raises for codes absent from
+its name dictionary, which is far larger than the trained set. **The template will happily accept a
+language the model cannot translate and return fluent-looking garbage.** Acceptance is therefore
+*not* a capability signal, and the web UI must never derive its language list from it.
+
+**F.2 — Decode cost is per token, and scripts differ by ~3×.** Measured fertility on FLORES devtest
+(20 sentences/language, `language_coverage.json`):
+
+| script | tokens/char | mean tokens/sentence | vs English |
+| :--- | ---: | ---: | ---: |
+| en (Latin) | 0.218 | 34.2 | 1.0× |
+| de (Latin) | 0.237 | 45.6 | 1.3× |
+| zh (Han) | 0.660 | 39.5 | 1.2× |
+| ja (Jpan) | 0.554 | 42.2 | 1.2× |
+| ko (Hangul) | 0.559 | 45.9 | 1.3× |
+| he (Hebrew) | 0.474 | 62.0 | 1.8× |
+| am (Ethiopic) | 0.607 | 65.7 | 1.9× |
+| lo (Lao) | 0.527 | 97.8 | **2.9×** |
+| km (Khmer) | 0.472 | 103.5 | **3.0×** |
+| hy (Armenian) | 0.547 | 105.7 | **3.1×** |
+
+Byte-fallback pieces are ~0 everywhere (3 in Khmer), so the tokenizer covers these scripts properly
+— the cost is genuine subword fragmentation, not encoding failure. **At the projected ~4 tok/s, an
+Armenian or Khmer sentence is ~26 s, not ~12 s.** Latency claims and UI timeouts must be per-script.
+
+Tasks:
+- [ ] Extend the bake-off to a **language matrix**: ≥20 target languages spanning every script above
+      (Latin, Cyrillic, Greek, Han, Kana, Hangul, Arabic, Hebrew, Devanagari, Bengali, Tamil, Thai,
+      Lao, Khmer, Ethiopic, Georgian, Armenian), en→X and X→en, n≥30/pair, same scorer/signature.
+- [ ] Produce `languages.json` — a **measured capability manifest**: per pair, BLEU/chrF, mean
+      tokens/sentence, projected seconds/sentence, and a `supported: true/false` verdict against an
+      explicit quality bar. Suggested bar: chrF ≥ 45 **and** BLEU ≥ 15 vs the bf16 reference on the
+      same sample; below that, mark `degraded` and do not advertise it as supported.
+- [ ] **Script correctness checks beyond BLEU**: Unicode NFC normalisation, no mojibake (the board's
+      LFM2.5 Czech output showed encoding damage), correct RTL handling for ar/he/fa, no stray
+      `<0xNN>` byte-fallback tokens in output, and no leakage of the instruction preamble.
+- [ ] Re-run activation calibration (§5.2) with a **script-balanced** corpus; verify per-script
+      cosine does not degrade relative to Latin.
+- **Gate**: every language advertised in the UI has a measured pass in `languages.json`; no
+      language is advertised on template acceptance alone; per-script latency recorded.
+
+### Phase G — Board web server (final milestone)
+
+Expose the translation engine on `roma` as a LAN web service, modelled on
+[`src/lfm3_harness/`](../lfm3_harness/) (zero-build SPA + FastAPI + systemd), not on a new framework.
+
+**G.0 — Platform constraint, measured.** `roma` has **FastAPI 0.101 / pydantic 1.10.14**. The LFM
+harness runs there because it **never declares pydantic models** — it handles plain dicts. By
+contrast `src/LFM3/lfm3_openai_server.py` uses v2 `ConfigDict` and therefore *cannot* run on the
+board (that is why the bake-off gateway runs on the dev host). **The translation server must follow
+the harness pattern: no pydantic v2 APIs.** Do not "fix" this by upgrading the board's pydantic —
+that would break the existing harness.
+
+- [ ] **CLI first**: `translategemma_v2 --source en --target cs --input file.txt`, batch file mode
+      and a REPL, so the engine is usable and debuggable before any HTTP exists.
+- [ ] **Engine daemon**: `translategemma_v2 --daemon <port>`, JSON-lines, weights resident in
+      dual-die MMZ, mirroring `lfm3_v2`'s daemon contract (turn telemetry, cache stats, clean
+      `SIGINT` teardown, no leaked KV files).
+- [ ] **Relationship to the existing gateway**: the translation daemon speaks the same JSON-lines
+      contract as `lfm3_v2`, so it can *also* be registered as a backend in
+      `src/LFM3/lfm3_openai_server.py` for free OpenAI compatibility on the dev host. The board-side
+      server below is the product surface; the gateway shim is a convenience, not a duplicate
+      implementation.
+- [ ] **Server** `src/TranslateGemma-4B-IT/server.py`: FastAPI, zero-build SPA, no pydantic models.
+      Endpoints:
+      - `GET  /healthz`, `GET /v1/models`
+      - `GET /v1/languages` → serves the **measured** `languages.json` from Phase F, including
+        `degraded` entries flagged as such. Capability-gated exactly like the harness gates `look`.
+      - `POST /v1/translate` `{text, source, target}` → `{text, tokens, seconds, cache}`; rejects
+        unsupported pairs with `400` and a clear reason rather than emitting garbage.
+      - `POST /v1/translate/stream` → SSE token stream with abort-on-disconnect.
+      - `POST /v1/translate/batch` → document/line batch with per-line progress.
+      - OpenAI-compatible `POST /v1/chat/completions` shim so existing clients (and the bake-off
+        harness) can drive it unchanged.
+- [ ] **Prompt construction server-side**: build the structured TranslateGemma template (§2.4)
+      exactly, including full language names. Never let the caller supply a raw prompt that bypasses
+      it — the en-de Dutch incident (§2.4) is what happens when the instruction is loose.
+- [ ] **Web UI** (`web/index.html`, `app.js`, `styles.css`, zero build): source/target selectors
+      populated from `/v1/languages`, swap button, live token stream, per-request latency and
+      token counts, and a visible warning when a pair is `degraded`. **Fonts must cover every
+      advertised script** (CJK, Indic, Khmer/Lao, Ethiopic, Armenian, RTL) — verify rendering, do
+      not assume the browser default font covers them.
+- [ ] **Deploy**: `deploy/translategemma.service` + `start_roma_translategemma.sh`, following the
+      harness deploy pattern; document `sudo`/udev requirements for `/dev/npu*`.
+- [ ] **Tests**: host-side offline suite with a mock daemon (the harness's
+      `test_openai_prefix_telemetry.py` pattern) **plus a live `roma` suite** covering every
+      advertised language, SSE abort, backend-death `502/504`, and clean teardown
+      (`PORTS_FREE`, `setDevice=0`, clean `dmesg`).
+- **Gate**: live LAN verification on `roma` for ≥20 languages; UI renders every advertised script;
+      unsupported pair rejected cleanly; no kernel Oops; teardown leaves no resident models.
 
 ---
 
 ## 7. Decisions Taken (2026-11-24)
 
-1. **Bake-off first.** The port does **not** start until Phase A-1 shows a material quality gap
-   between TranslateGemma and the models already running here. This is a gate, not a suggestion.
-2. **Context budget: deferred to Phase A.** Decide after reading the target's own config and prompt
-   template; 8K (~290 MB KV) is the working assumption, 32K (~671 MB) is affordable if document
-   translation is the use case. Must be settled before Phase B, since KV length is compiled in.
-3. **Weight source: the LiteRT `.task`.** Reuse Google's per-channel INT8 weights and scales; we
-   calibrate only activation boundaries (§5.4). SafeTensors remains the fallback if the `.task`
-   layout proves awkward.
-4. **Still blocked on the user**: HF Gemma licence acceptance + token. Note this blocks *the port*,
-   **not** the bake-off — Phase A-1 needs neither (see below).
+1. **Bake-off first — done, and the gate is passed.** Phase A-1 ran on 2026-11-24 (120 samples,
+   4 systems, 0 errors). The board is competitive on en-de/en-fr but collapses on Czech and trails
+   on Chinese. The user's scope is **many languages**, so the port **proceeds**. Result and evidence
+   in § Phase A-1 RESULT and [`bakeoff/results/`](bakeoff/results/).
+2. **Context budget: 8K working assumption, unchanged but now justified.** The target's
+   `max_position_embeddings` is 131072, but translation is sentence/paragraph-scoped and 29 of 34
+   layers are SWA-1024 rings whose cost is fixed regardless of context. 8K ≈ 290 MB KV; 32K ≈ 671 MB
+   is affordable if document translation becomes the use case. Must be settled before Phase B —
+   KV length is compiled into the graphs, and `manifest.json` must declare it honestly.
+3. **Weight source: revised — SafeTensors + our own W8A16, not the LiteRT `.task`.** Two reasons.
+   (a) The SafeTensors checkpoint is **already on the reference box**, while the `.task` is still
+   gated; choosing it removes the last access blocker. (b) §46 established that INT8 *weights* are
+   innocent (logits cosine 0.99890) while **activation/boundary quantization** is what collapses
+   accuracy (0.83899). The `.task` is weight-only INT8 with float activations, so its weights buy
+   us little that we cannot reproduce, and the accuracy work is on the activation side either way.
+   The proven recipe here is **W8A16 + INT16 dyntok**. Revisit only if the `.task` layout turns out
+   to carry calibration data we cannot regenerate.
+4. **Multilingual is a measured capability, not an assumption.** The template accepts 581 codes but
+   the model was trained on 55 (Phase F.1). Nothing may be advertised to a user without a measured
+   pass in `languages.json`. This mirrors the harness rule: never advertise an unavailable tool.
+5. **The board web server follows the LFM harness pattern, not the OpenAI gateway pattern.**
+   `roma` has pydantic 1.10; the harness works because it declares no pydantic models. Upgrading the
+   board's pydantic to run the gateway would break the existing harness — so the new server avoids
+   v2 APIs instead (Phase G.0).
+6. **No longer blocked on the user for access.** The HF checkpoint is present. Only the optional
+   LiteRT `.task` remains gated, and decision 3 makes it non-essential.
 
 ---
 

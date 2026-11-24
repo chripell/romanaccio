@@ -125,8 +125,7 @@ class OpenAIBackend:
             body = {
                 "model": self.model,
                 "messages": [{"role": "user",
-                              "content": self.prompt.format(src=s.src, src_lang=s.src_lang,
-                                                          tgt_lang=s.tgt_lang)}],
+                              "content": self.prompt.format(**prompt_fields(s))}],
                 "temperature": 0.0,
                 "max_tokens": self.max_tokens,
                 "stream": False,
@@ -164,6 +163,10 @@ class HFBackend:
         self.device = device if (device != "cuda" or torch.cuda.is_available()) else "cpu"
         self.dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16,
                       "float32": torch.float32}[dtype]
+        self.chat_format = cfg.get("chat_format", "plain")
+        if self.chat_format not in ("plain", "translategemma"):
+            raise SystemExit(f"unknown chat_format: {self.chat_format}")
+        self.lang_codes = cfg.get("lang_codes", {})
         self.hf_config = AutoConfig.from_pretrained(self.model_id, token=os.environ.get("HF_TOKEN"))
         self.tok = AutoTokenizer.from_pretrained(self.model_id, token=os.environ.get("HF_TOKEN"))
         self.is_seq2seq = bool(getattr(self.hf_config, "is_encoder_decoder", False))
@@ -171,21 +174,37 @@ class HFBackend:
         if device == "cuda" and self.device == "cpu":
             self.notes.append("CUDA requested but unavailable; ran on CPU (timings not comparable)")
 
+        # Gemma-3 checkpoints are `Gemma3ForConditionalGeneration` (text + SigLIP vision tower).
+        # AutoModelForCausalLM rejects that config, so pick the class from the declared arch.
+        arch = (getattr(self.hf_config, "architectures", None) or [""])[0]
         if self.is_seq2seq:
-            from transformers import AutoModelForSeq2SeqLM
-            self.model = AutoModelForSeq2SeqLM.from_pretrained(
-                self.model_id, dtype=self.dtype, token=os.environ.get("HF_TOKEN")).to(self.device)
+            from transformers import AutoModelForSeq2SeqLM as AutoClass
+        elif "ForConditionalGeneration" in arch and hasattr(self.hf_config, "vision_config"):
+            from transformers import AutoModelForImageTextToText as AutoClass
+            self.notes.append("multimodal checkpoint; vision tower loaded but unused for text")
         else:
-            from transformers import AutoModelForCausalLM
-            self.model = AutoModelForCausalLM.from_pretrained(
-                self.model_id, dtype=self.dtype, token=os.environ.get("HF_TOKEN")).to(self.device)
+            from transformers import AutoModelForCausalLM as AutoClass
+        self.model_class = AutoClass.__name__
+        self.model = AutoClass.from_pretrained(
+            self.model_id, dtype=self.dtype, token=os.environ.get("HF_TOKEN")).to(self.device)
         self.model.eval()
         if self.tok.pad_token_id is None:
             self.tok.pad_token = self.tok.eos_token
         self.tok.padding_side = "left" if not self.is_seq2seq else "right"
 
     def _prompt_for(self, s: Sample) -> str:
-        return self.prompt.format(src=s.src, src_lang=s.src_lang, tgt_lang=s.tgt_lang)
+        return self.prompt.format(**prompt_fields(s))
+
+    def _messages_for(self, s: Sample) -> list[dict]:
+        """TranslateGemma's template *requires* structured content and raises on a plain string,
+        so its instruction text comes from the model's own template, not from DEFAULT_PROMPT."""
+        if self.chat_format == "translategemma":
+            return [{"role": "user", "content": [{
+                "type": "text",
+                "source_lang_code": self.lang_codes.get(s.src_lang, s.src_lang),
+                "target_lang_code": self.lang_codes.get(s.tgt_lang, s.tgt_lang),
+                "text": s.src}]}]
+        return [{"role": "user", "content": self._prompt_for(s)}]
 
     def _encode(self, batch: list[Sample]):
         torch = self.torch
@@ -199,7 +218,7 @@ class HFBackend:
             return enc, {"forced_bos_token_id": forced}
         texts = []
         for s in batch:
-            msg = [{"role": "user", "content": self._prompt_for(s)}]
+            msg = self._messages_for(s)
             if getattr(self.tok, "chat_template", None):
                 texts.append(self.tok.apply_chat_template(msg, tokenize=False,
                                                           add_generation_prompt=True))
@@ -241,9 +260,12 @@ class HFBackend:
                 dt = time.perf_counter() - t0
                 res.seconds.extend([dt / len(batch)] * len(batch))
         res.meta = {"model": self.model_id, "device": self.device, "dtype": str(self.dtype),
+                    "model_class": self.model_class, "chat_format": self.chat_format,
                     "seq2seq": self.is_seq2seq, "batch_size": self.batch_size,
                     "decoding": "greedy (do_sample=False, num_beams=1)",
-                    "max_new_tokens": self.max_new_tokens, "prompt": self.prompt,
+                    "max_new_tokens": self.max_new_tokens,
+                    "prompt": ("model's own chat_template (structured content)"
+                               if self.chat_format == "translategemma" else self.prompt),
                     "notes": sorted(set(self.notes))}
         return res
 
@@ -270,8 +292,27 @@ class StubBackend:
         return res
 
 
-DEFAULT_PROMPT = ("Translate the following text from {src_lang} to {tgt_lang}. "
-                  "Output only the translation, with no explanation.\n\n{src}")
+# Full language names, not bare ISO codes. A 4-sentence smoke run showed LFM3-1.7B answering an
+# "en to de" prompt in *Dutch* (BLEU 0.37); TranslateGemma's own template spells names out, so
+# using codes here would handicap the board systems rather than measure them.
+LANG_NAME = {
+    "en": "English", "de": "German", "fr": "French", "es": "Spanish", "it": "Italian",
+    "pt": "Portuguese", "nl": "Dutch", "pl": "Polish", "cs": "Czech", "uk": "Ukrainian",
+    "ru": "Russian", "zh": "Simplified Chinese", "ja": "Japanese", "ko": "Korean",
+    "ar": "Arabic", "hi": "Hindi", "tr": "Turkish", "vi": "Vietnamese", "id": "Indonesian",
+    "sv": "Swedish", "el": "Greek", "ro": "Romanian", "hu": "Hungarian", "da": "Danish",
+    "fi": "Finnish", "no": "Norwegian", "th": "Thai", "he": "Hebrew", "bn": "Bengali",
+    "sw": "Swahili",
+}
+
+DEFAULT_PROMPT = ("Translate the following text from {src_name} into {tgt_name}. "
+                  "Output only the {tgt_name} translation, with no explanation.\n\n{src}")
+
+
+def prompt_fields(s: Sample) -> dict[str, str]:
+    return {"src": s.src, "src_lang": s.src_lang, "tgt_lang": s.tgt_lang,
+            "src_name": LANG_NAME.get(s.src_lang, s.src_lang),
+            "tgt_name": LANG_NAME.get(s.tgt_lang, s.tgt_lang)}
 
 # Subset of FLORES-200 / NLLB language codes. Extend as needed; unknown codes pass through.
 NLLB_LANG = {

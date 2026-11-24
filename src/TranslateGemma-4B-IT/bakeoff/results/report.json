@@ -1,0 +1,229 @@
+{
+  "protocol": {
+    "data": "sample.jsonl",
+    "n_samples": 120,
+    "pairs": [
+      "en-cs",
+      "en-de",
+      "en-fr",
+      "en-zh"
+    ],
+    "decoding": "greedy for every system",
+    "sacrebleu_version": "2.6.0",
+    "python": "3.14.10"
+  },
+  "systems": {
+    "translategemma-4b": {
+      "kind": "hf",
+      "meta": {
+        "model": "/home/inukai/git/translategemma-4b-it",
+        "device": "cuda",
+        "dtype": "torch.bfloat16",
+        "model_class": "AutoModelForImageTextToText",
+        "chat_format": "translategemma",
+        "seq2seq": false,
+        "batch_size": 8,
+        "decoding": "greedy (do_sample=False, num_beams=1)",
+        "max_new_tokens": 256,
+        "prompt": "model's own chat_template (structured content)",
+        "notes": [
+          "multimodal checkpoint; vision tower loaded but unused for text"
+        ]
+      },
+      "n_ok": 120,
+      "n_errors": 0,
+      "errors": {},
+      "total_seconds": 36.567,
+      "mean_seconds_per_sentence": 0.3047
+    },
+    "nllb-200-600m": {
+      "kind": "hf",
+      "meta": {
+        "model": "facebook/nllb-200-distilled-600M",
+        "device": "cuda",
+        "dtype": "torch.bfloat16",
+        "model_class": "AutoModelForSeq2SeqLM",
+        "chat_format": "plain",
+        "seq2seq": true,
+        "batch_size": 8,
+        "decoding": "greedy (do_sample=False, num_beams=1)",
+        "max_new_tokens": 256,
+        "prompt": "Translate the following text from {src_name} into {tgt_name}. Output only the {tgt_name} translation, with no explanation.\n\n{src}",
+        "notes": []
+      },
+      "n_ok": 120,
+      "n_errors": 0,
+      "errors": {},
+      "total_seconds": 6.444,
+      "mean_seconds_per_sentence": 0.0537
+    },
+    "lfm3-1.7b-roma": {
+      "kind": "openai",
+      "meta": {
+        "base_url": "http://127.0.0.1:8000",
+        "model": "lfm3-1.7b",
+        "prompt": "Translate the following text from {src_name} into {tgt_name}. Output only the {tgt_name} translation, with no explanation.\n\n{src}",
+        "temperature": 0.0,
+        "max_tokens": 256
+      },
+      "n_ok": 120,
+      "n_errors": 0,
+      "errors": {},
+      "total_seconds": 651.711,
+      "mean_seconds_per_sentence": 5.4309
+    },
+    "lfm2.5-8b-a1b-roma": {
+      "kind": "openai",
+      "meta": {
+        "base_url": "http://127.0.0.1:8000",
+        "model": "lfm2.5-8b-a1b",
+        "prompt": "Translate the following text from {src_name} into {tgt_name}. Output only the {tgt_name} translation, with no explanation.\n\n{src}",
+        "temperature": 0.0,
+        "max_tokens": 256
+      },
+      "n_ok": 120,
+      "n_errors": 0,
+      "errors": {},
+      "total_seconds": 736.689,
+      "mean_seconds_per_sentence": 6.1391
+    }
+  },
+  "scores": {
+    "translategemma-4b": {
+      "en-cs": {
+        "bleu": 21.503,
+        "chrf": 50.855,
+        "n": 30,
+        "tokenize": "13a",
+        "signature": "nrefs:1|case:mixed|eff:no|tok:13a|smooth:exp|version:2.6.0",
+        "notes": []
+      },
+      "en-de": {
+        "bleu": 28.841,
+        "chrf": 59.974,
+        "n": 30,
+        "tokenize": "13a",
+        "signature": "nrefs:1|case:mixed|eff:no|tok:13a|smooth:exp|version:2.6.0",
+        "notes": []
+      },
+      "en-fr": {
+        "bleu": 35.996,
+        "chrf": 63.453,
+        "n": 30,
+        "tokenize": "13a",
+        "signature": "nrefs:1|case:mixed|eff:no|tok:13a|smooth:exp|version:2.6.0",
+        "notes": []
+      },
+      "en-zh": {
+        "bleu": 34.245,
+        "chrf": 30.405,
+        "n": 30,
+        "tokenize": "zh",
+        "signature": "nrefs:1|case:mixed|eff:no|tok:zh|smooth:exp|version:2.6.0",
+        "notes": []
+      }
+    },
+    "nllb-200-600m": {
+      "en-cs": {
+        "bleu": 21.662,
+        "chrf": 51.626,
+        "n": 30,
+        "tokenize": "13a",
+        "signature": "nrefs:1|case:mixed|eff:no|tok:13a|smooth:exp|version:2.6.0",
+        "notes": []
+      },
+      "en-de": {
+        "bleu": 33.01,
+        "chrf": 60.874,
+        "n": 30,
+        "tokenize": "13a",
+        "signature": "nrefs:1|case:mixed|eff:no|tok:13a|smooth:exp|version:2.6.0",
+        "notes": []
+      },
+      "en-fr": {
+        "bleu": 38.451,
+        "chrf": 62.48,
+        "n": 30,
+        "tokenize": "13a",
+        "signature": "nrefs:1|case:mixed|eff:no|tok:13a|smooth:exp|version:2.6.0",
+        "notes": []
+      },
+      "en-zh": {
+        "bleu": 20.568,
+        "chrf": 20.064,
+        "n": 30,
+        "tokenize": "zh",
+        "signature": "nrefs:1|case:mixed|eff:no|tok:zh|smooth:exp|version:2.6.0",
+        "notes": []
+      }
+    },
+    "lfm3-1.7b-roma": {
+      "en-cs": {
+        "bleu": 4.815,
+        "chrf": 36.206,
+        "n": 30,
+        "tokenize": "13a",
+        "signature": "nrefs:1|case:mixed|eff:no|tok:13a|smooth:exp|version:2.6.0",
+        "notes": []
+      },
+      "en-de": {
+        "bleu": 34.394,
+        "chrf": 63.289,
+        "n": 30,
+        "tokenize": "13a",
+        "signature": "nrefs:1|case:mixed|eff:no|tok:13a|smooth:exp|version:2.6.0",
+        "notes": []
+      },
+      "en-fr": {
+        "bleu": 30.04,
+        "chrf": 61.884,
+        "n": 30,
+        "tokenize": "13a",
+        "signature": "nrefs:1|case:mixed|eff:no|tok:13a|smooth:exp|version:2.6.0",
+        "notes": []
+      },
+      "en-zh": {
+        "bleu": 26.743,
+        "chrf": 24.857,
+        "n": 30,
+        "tokenize": "zh",
+        "signature": "nrefs:1|case:mixed|eff:no|tok:zh|smooth:exp|version:2.6.0",
+        "notes": []
+      }
+    },
+    "lfm2.5-8b-a1b-roma": {
+      "en-cs": {
+        "bleu": 2.923,
+        "chrf": 30.317,
+        "n": 30,
+        "tokenize": "13a",
+        "signature": "nrefs:1|case:mixed|eff:no|tok:13a|smooth:exp|version:2.6.0",
+        "notes": []
+      },
+      "en-de": {
+        "bleu": 32.28,
+        "chrf": 62.124,
+        "n": 30,
+        "tokenize": "13a",
+        "signature": "nrefs:1|case:mixed|eff:no|tok:13a|smooth:exp|version:2.6.0",
+        "notes": []
+      },
+      "en-fr": {
+        "bleu": 34.399,
+        "chrf": 61.661,
+        "n": 30,
+        "tokenize": "13a",
+        "signature": "nrefs:1|case:mixed|eff:no|tok:13a|smooth:exp|version:2.6.0",
+        "notes": []
+      },
+      "en-zh": {
+        "bleu": 17.322,
+        "chrf": 22.164,
+        "n": 30,
+        "tokenize": "zh",
+        "signature": "nrefs:1|case:mixed|eff:no|tok:zh|smooth:exp|version:2.6.0",
+        "notes": []
+      }
+    }
+  }
+}
