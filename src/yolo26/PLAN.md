@@ -456,6 +456,23 @@ resolutions, or segmentation proto shapes. Immunity is per-geometry; re-run for 
       TOPS.
 - **Gate**: measured FPS recorded with the cost-model breakdown; ≥1.8× dual-die scaling.
 
+#### PHASE E NOTE — head placement unresolved; a measurement bug invalidated the diagnosis
+
+Moving the head's convs to the NPU compiles and is ~240× faster, but is numerically wrong
+(FINDINGS §58.4) and is **not adopted**. The CPU head (§58.3, 0.414 s) remains the correct path.
+
+`rescale_branch.py` implements the deployable per-branch rescale (final conv only, exact host
+compensation). It does **not** recover accuracy: NPU×10 vs the original golden is still 0.803.
+
+**FINDINGS §59 retracts §§58.5–58.7's diagnosis.** A self-comparison bug — golden staged at the same
+path as the dump — made failing probes report `distance 0 PASS`. Re-measured with separate
+directories, the 1×1 conv, both head stages, both stage pairs and all chain3 variants **FAIL**. The
+"activation magnitude" root cause is therefore unsupported. `vision_session` now refuses
+golden-path == dump-path.
+
+Unaffected: the trunk loadables, end-to-end 8.14e-05, the C++ head numbers, integrity/soak/HW-01,
+and all timings. Head placement on the NPU is an **open** problem, not a diagnosed one.
+
 ### Phase F — Task accuracy — **flash**
 - [ ] mAP50-95 on COCO `val2017` (full or a fixed 1000-image subset), INT8 vs FP32 golden.
 - [ ] Compare against the published 40.9 / 40.1 (n) as a *sanity* check only — our subset and
