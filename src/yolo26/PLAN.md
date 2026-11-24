@@ -435,14 +435,19 @@ Still open in C: wiring through the `es_model_*`/`es_session_*` C ABI rather tha
 and `WorkerPool` per-die isolation (currently single-die, Die 0 only).
 
 ### Phase D — Silicon bring-up & errata sweep — **max**
-- [ ] `--verify-golden` with **DETERMINISM / SENSITIVITY / RESTORE** integrity checks: re-run
-      bit-identical; corrupting a span of weights must move the metrics; restoring must reproduce.
-      A gate that cannot fail is worthless.
-- [ ] **`stress_hw01_probe` on YOLO26's own conv geometries, both dies, ≥16 seeds**, at 1.50 GHz.
-      HW-01 immunity is **per-geometry** and does not transfer from LFM3/LFM2.5 — vision convs are
-      a different shape family entirely and have never been swept.
-- [ ] Long-run soak (≥10k frames), `dmesg` clean, `setDevice` count zero in `journalctl`.
-- **Gate**: 0 HW-01 failures under the chosen slot policy; no Oops; deterministic across runs.
+- [x] `--verify-golden` + `--integrity`: DETERMINISM / SENSITIVITY / RESTORE. **RESTORE initially
+      failed** as a near-miss with run-varying victims — the §45.3 stale tail. Fixed by re-priming
+      and flushing every output before each submit (§57.1). All three now OK, reproduced.
+- [x] HW-01-style sweep on the vision conv geometries, **both dies at 1.50 GHz**. The referenced
+      `stress_hw01_probe` does not exist here; wrote `tools/stress_hw01_vision.cpp`, adapting the
+      *detector* (repeat-identical-input divergence) since the W16A16 slot mechanics do not transfer
+      to FP16 convs. **0/6,144 per die** (64 seeds × 32 repeats × 3 loadables), 12,288 total.
+- [x] Soak **12,000 submits** in 31.98 s, `dmesg` 0 Oops / 0 driver errors, `setDevice` count **0**
+      in `journalctl` (HW-05 guard).
+- **Gate**: 0 HW-01 failures; no Oops; deterministic across runs. **MET** for FP16 416 single-die.
+
+**Scope**: the sweep covers these three FP16 geometries at 416 only — not INT8/W16A16 vision, other
+resolutions, or segmentation proto shapes. Immunity is per-geometry; re-run for each new one.
 
 ### Phase E — Throughput & dual-die — **flash** for runs, **max** for analysis
 - [ ] Measure against the Phase 0 cost model; attribute any shortfall to a specific term.

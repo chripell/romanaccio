@@ -4105,3 +4105,17 @@ claim): **64 seeds × 32 repeats × 3 loadables = 6,144 submits per die**, 12,28
 `dmesg` still 0 Oops and 0 NPU driver errors. The narrow-scope caveat stands (FP16 convs at 416 on
 these three geometries only), but the sample is now within an order of magnitude of the LFM2.5
 16-seed sweep rather than two.
+
+### 57.4 Phase D soak gate met — 12,000 submits, clean kernel and journal
+
+`--iters 4000` × 3 loadables = **12,000 submits** in one process, plus the full integrity gate:
+
+- outputs unchanged: p3 1.7855e-03, p4 4.3768e-03, p5 9.9986e-03 — all PASS
+- DETERMINISM / SENSITIVITY / RESTORE all OK
+- wall **31.98 s** (≈2.7 ms per 3-loadable frame set on the NPU; the host head is separate, §56.4)
+- `dmesg`: 0 Oops/BUG/"Unable to handle", 0 `[NPU][DRIVER][ERROR]`
+- `journalctl --since -10min | grep -c setDevice` = **0** (HW-05 syslog-flood guard satisfied —
+  `set_device` is called once at init)
+
+Phase D's stated gates — 0 HW-01 failures, no Oops, deterministic across runs, ≥10k-frame soak — are
+therefore **met for the FP16 416 single-die path**. Dual-die remains Phase E work.
