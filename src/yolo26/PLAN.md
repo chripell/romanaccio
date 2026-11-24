@@ -382,6 +382,32 @@ submit through `src/eswin_runtime` and control the buffers ourselves — which y
 golden comparison, stronger than the simulator one. Also learned: vendor INT8 IO is **1 byte per
 element at scale 1/127**, and **`/tmp` on `roma` is wiped by reboot** (stage under `~/vision_work/`).
 
+#### PHASE B ACCURACY GATE — MET for FP16, 2026-11-24 (FINDINGS §55.13–§55.18)
+
+The differential was done on **silicon**, not the simulator (§54.5), via `probe_vision_infer`.
+Two conventions were wrong and are now fixed and measured:
+
+1. **Conv input staging**: contiguous channel-atom-4 `[C/4,H,W,4]`, output plain NCHW. Six dense conv
+   graphs go from 0.17–0.44 to **distance 7.4e-08 … 8.4e-08**. A `C=3` image input stays NCHW.
+2. **One output per loadable.** With all three outputs in one build the trunk gave P3 0.998 /
+   P4 0.624 / P5 0.044. Split with `split_outputs.py`, each golden regenerated from its own graph,
+   **fresh-verified**:
+
+| loadable | cosine | distance | gate ≤0.01 |
+| :--- | ---: | ---: | :--- |
+| `only_p3` | 0.9982145205 | 1.79e-03 | **PASS** |
+| `only_p4` | 0.9956234254 | 4.38e-03 | **PASS** |
+| `only_p5` | 0.9900023683 | 1.00e-02 | **PASS, no margin** |
+
+Single-output builds read as **plain NCHW**. **P5 passes at 9.9976e-03 against a 1e-02 gate** — it is
+one rounding from failing and must be treated as marginal, not comfortable.
+
+- [x] FP16 differential vs golden on silicon, all trunk outputs within the gate.
+- [ ] **Cost of the fix**: the backbone is recomputed per output (3 passes). Measure in Phase E
+      before choosing this over a fused build.
+- [ ] INT8 still blocked at submit (§54.3); no INT8 accuracy claim.
+- [ ] Improve P5's margin (calibration/precision), since 1e-02 is not a safe operating point.
+
 ### Phase C — Runtime engine — **max**
 - [ ] Reuse `src/eswin_runtime`: `WorkerPool` (per-die process isolation), DMA alloc/flush,
       `es_model_*`/`es_session_*` C ABI. Do **not** write a new NPU binding layer.
