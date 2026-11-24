@@ -5379,3 +5379,61 @@ The gate (YOLO26n detect **and** seg end-to-end, box mAP drop < 1.0, mask < 1.5)
   the split points are known. This is real implementation work — a host attention with softmax plus
   two extra loadable boundaries per block — not a compiler flag, and it is **not done**.
 - Every measured vision accuracy number therefore remains **yolov8n**, not YOLO26.
+
+---
+
+## 79. Phase J — INT8 does not wedge the driver. The failure is FP16-sized IO against an INT8 loadable
+
+The recorded claim was "INT8 compiles but submitting wedges the driver globally, requiring a reboot".
+**Not reproduced.** Both an INT8 single conv and the INT8 trunk **load, submit and return cleanly**,
+with no Oops and no wedge.
+
+### 79.1 What actually happens
+
+`vision_session` sizes every tensor as **2 bytes/element**. An EsAAC `--quant-stats` loadable declares
+**1 byte/element**. Read from the loadables themselves (`ModelReader`, IO entries flags 5/9):
+
+| build | input bytes | output bytes | elements | bytes/elem |
+| :--- | ---: | ---: | :--- | ---: |
+| INT8 `bigci128_co256_hw13` | **21632** | **43264** | 21632 in / 43264 out | **1** |
+| FP16 (same class of graph) | 1572864 | 524288 | 786432 / 262144 | 2 |
+
+So the manifest's `128 13 13` / `256 13 13` made the tool declare **43264 / 86528** — exactly **2×**
+the loadable's surfaces. The driver says so in those terms:
+
+```
+setup_hw_desc_src:539 invalid input c0
+edma_tensor_unfold:904 cnt: -22 desc_num: 1
+commit_new_io_tensor:544 model 1 io_tensor_size 224 != win_arg->tensor_size 112
+```
+
+**224 vs 112 is the same 2× factor.** This is a descriptor-size mismatch, not a quantization defect.
+
+### 79.2 The single conv's "non-finite output" is the same bug seen from the other side
+
+Feeding the FP16-sized buffer, the INT8 conv returned **2.42% non-finite**, finite absmax exactly
+**65504** (FP16 max), and **21633 zeros out of 43264** — i.e. ~half. That is what reading 1-byte INT8
+samples as 2-byte FP16 looks like: alternating garbage and zeros, with some bit patterns landing on
+inf. The tool's degenerate-output guard correctly refused it.
+
+**Calibration was tested and ruled out as the cause.** First build used random calibration
+(x threshold 4.502, y 7.736) while the real input reaches **6.461** and the real output **11.898** —
+a genuine under-coverage. Recalibrating on the actual input (`--inputs-from-npz`, thresholds 6.461 /
+11.724) produced **the same non-finite output**, so range was not the mechanism.
+
+### 79.3 Positive control and attributability
+
+The **same graph, same input, FP16 build** scores rel-L2 **4.0e-04** (§67.1). So the graph, the input
+and the golden are all sound; only the INT8 IO handling differs.
+
+An earlier comparison in this investigation was **invalid and discarded**: the pre-existing
+`dci8_npu_b1.model` was scored against `big128_13_gold.bin`, but `dci8_in.bin` is **not**
+`big128_13_in.bin` (verified byte-wise), and its source graph is unknown. That number is not used.
+
+### 79.4 Phase J status — blocker identified, fix is in our runtime
+
+- The "driver wedge" framing is **withdrawn**; no wedge occurred.
+- **Root cause**: `vision_session` has no INT8 IO path. It needs 1 byte/element surface sizing plus
+  quantize-on-stage / dequantize-on-read using the table's `int8_step` (= threshold/127).
+- **Not implemented**, so J's gate (N stable INT8 submits with box mAP drop < 1.0) is **not met**.
+  This is bounded runtime work, not a hardware or compiler limit — unlike Phase L's blocker.
