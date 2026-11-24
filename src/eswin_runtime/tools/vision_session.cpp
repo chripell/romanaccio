@@ -277,8 +277,18 @@ int main(int argc, char **argv) {
                         o.name.c_str(), dump.c_str(), (int)!any, (int)finite);
             ++failures;
         } else if (!golden_dir.empty()) {
+            // Refuse to compare a dump against itself. If --out-dir and --verify-golden resolve to
+            // the same file, the dump above has already overwritten the golden and the comparison
+            // is vacuously exact. That silently produced several false "distance 0" results.
+            const std::string gpath = golden_dir + "/" + o.name + ".bin";
+            if (gpath == dump) {
+                std::printf("FAIL: golden path == dump path (%s); use separate directories\n",
+                            gpath.c_str());
+                ++failures;
+                continue;
+            }
             std::vector<uint16_t> g;
-            if (read_file(golden_dir + "/" + o.name + ".bin", g, o.bytes())) {
+            if (read_file(gpath, g, o.bytes())) {
                 double c = cosine(p, g.data(), n);
                 bool pass = std::isfinite(c) && (1.0 - c) <= 0.01;
                 std::printf("  %-6s cos=%.10f distance=%.4e %s\n", o.name.c_str(), c,

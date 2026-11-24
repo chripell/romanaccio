@@ -4307,3 +4307,46 @@ fusion/tiling interaction, still not isolated.
 are a calibrated INT8/W16A16 head build, or splitting the branch into two loadables (0+1 and 2) with
 the intermediate staged by the host — the pairs are already proven exact, so that is the concrete
 next experiment rather than more rescaling.
+
+## 59. CORRECTION — a self-comparison bug invalidated §§58.5–58.7. Those results are retracted.
+
+**The bug.** In several isolate tests I staged the golden at `<dir>/o.bin` and also passed
+`--out-dir <dir>` with the output named `o`. `vision_session` writes the dump **before** reading the
+golden, so it overwrote the golden and then compared the output **against itself** — reporting
+`distance 0.0000e+00 PASS` vacuously. Every such result is meaningless.
+
+**Guard added**: `vision_session` now refuses when the golden path equals the dump path
+(`FAIL: golden path == dump path ... use separate directories`) and counts it as a failure.
+
+**Re-measured with separate directories** (`G/` golden, `D/` dumps), same loadables and inputs:
+
+| probe | reported (invalid) | **actual** |
+| :--- | :--- | ---: |
+| 1×1 conv `k1` | distance 0 PASS | **0.36122 FAIL** |
+| 3×3 conv `k3` (control) | distance 0 PASS | **0.32511 FAIL** |
+| head stage 0 `st0` | −2.22e-16 PASS | **0.40233 FAIL** |
+| head stage 1 `st1` | 0 PASS | **0.39827 FAIL** |
+| stages 0+1 `p01` | 0 PASS | **0.43373 FAIL** |
+| stages 1+2 `p12` | 0 PASS | **0.75447 FAIL** |
+| chain3 + SiLU | 0 PASS | **0.15924 FAIL** |
+| chain3 no SiLU | 0 PASS | **0.17730 FAIL** |
+| chain3 3×3,3×3,1×1 + SiLU | −2.22e-16 PASS | **0.28145 FAIL** |
+
+**Retracted conclusions**: §58.5 ("1×1 is exact, individual stages are exact") and §58.6's
+elimination table and its "activation magnitude" root cause are **not supported** — they rested on
+these self-comparisons. §58.7's rescaling result is also affected: its "NPU vs scaled graph's own
+golden = 1.11e-16 PASS" was a self-comparison. The *second* half of §58.7 (NPU×10 vs the original
+golden = 0.803 FAIL) was computed in a separate Python step against a distinct file and **stands**.
+
+**What still stands** (measured with genuinely separate files, via `probe_vi` + independent Python
+comparison, or `vision_head_check` against its own golden file):
+- §55.13 atom-4 input fix on the six dense convs (~8e-08).
+- §55.18 / §56 three split trunk loadables (1.79e-03 / 4.38e-03 / 1.00e-02), end-to-end 8.14e-05.
+- §56.4 / §58.3 C++ head vs ONNX head: box 1.71e-14, cls 7.59e-12; 0.414 s.
+- §57 integrity, soak, HW-01 sweep — those used repeat-vs-baseline in-memory comparison, not files.
+- §58.1/§58.2 timings and dual-die scaling — timing, not numeric comparison.
+- §58.4 branch FAILures — a FAIL cannot be produced by self-comparison, so those stand.
+
+**Lesson, and it is the expensive kind**: a gate that compares a thing to itself always passes. The
+existing DETERMINISM/SENSITIVITY/RESTORE gate would not have caught this because it compares
+in-memory buffers, not the golden file path. Path-identity checks belong in every comparison tool.
