@@ -539,6 +539,7 @@ accuracy gate, not the whole phase.
 - **Gate — accuracy MET, cost attribution NOT MET**: mask mAP drop < 1.5 ✓; per-frame readback and
       cache-maintenance cost measured and attributed ✗ (proto is on the CPU, so there is no proto
       readback to attribute); no HW-01 failures on new NPU geometries — none added.
+      Outstanding work is scheduled as **Phase M** (DSP + attribution), which depends on **Phase I**.
 
 ### Phase H — Product surface: production API + test web UI + camera — **flash**
 
@@ -589,7 +590,155 @@ Evidence in FINDINGS §62 and `src/yolo26/README.md`.
       - [ ] MJPEG abort — deferred with the feature
 - **Gate (detect + segment) — MET**: offline 35/35, live 29/29, browser 13/13 on `roma`;
       unsupported task rejected cleanly; 4 concurrent requests serialized with identical results;
-      0 kernel Oops. Still owes video/camera and two concurrent streams.
+      0 kernel Oops. Still owes video/camera and two concurrent streams — **Phase N**; the panel,
+      variants, CLI and cold-start diagnosis are **Phase O**.
+
+---
+
+### Follow-up phases — added 2026-11-24 from the Phase G/H gaps
+
+Phases G and H met their gates, but partly by **routing around** blockers rather than solving them:
+the head and proto are on the CPU because NPU convs with real weights diverge for an **undiagnosed**
+reason, INT8 and >416 are still closed, and the model actually measured is **yolov8n, not YOLO26**.
+These phases exist so that debt is scheduled rather than forgotten.
+
+| Phase | Follow-up | Depends on | Tier |
+| :--- | :--- | :--- | :--- |
+| **I** | Root-cause the NPU real-weight conv divergence | — (**keystone**) | **max** |
+| **J** | INT8 on the vision path (submit wedges the driver) | — | **max** |
+| **K** | Resolution gate: load above 416 | — | **max** |
+| **L** | YOLO26 proper — C2PSA/TopK off the NPU path | — | **max** |
+| **M** | DSP lowering, per-stage telemetry, cost attribution | **I** | **max** lowering, **flash** runs |
+| **N** | Video / camera / stream concurrency | — | **flash** (**max** for zero-copy MMZ) |
+| **O** | Test-bench & service completeness | — | **flash** (**max** for cold-start diagnosis) |
+
+**Ordering.** I is the keystone: it decides whether the head/proto can ever return to the NPU, and
+M is meaningless until it answers. J, K, L are independent compiler/driver investigations and can
+run in any order; L is the one that makes the port match its *stated* target. N and O are product
+work that does not need any of the above.
+
+Reproduction for everything already built is in [`README.md`](README.md) and the `bakeoff/` scripts;
+each phase below names the tool it extends rather than inventing a new one.
+
+### Phase I — Root-cause the NPU real-weight conv divergence — **max**
+
+The single most valuable open question. Short conv subgraphs with **real** weights diverge on the
+NPU while the heavily-fused trunk passes: measured cosines **0.16–0.75** (k1 0.361, k3 0.325,
+stride-2 0.402/0.398, p01 0.434, p12 0.754, chain3 0.159–0.281, `proto_a` 0.427) against trunk
+distances of 1.6e-03–4.9e-03. So it is **not** "convs do not work" — something distinguishes these
+graphs, and nobody knows what.
+
+- [ ] Re-establish the baseline with the guards now in place: separate golden/dump directories and
+      the path-identity check. §59 retracted an entire diagnosis because golden and dump were the
+      same file; do not rebuild on that.
+- [ ] **Positive and negative control on every probe**: a build known to pass must pass, and
+      perturbed weights must fail. A probe that cannot fail is not evidence.
+- [ ] Test whether the derived weight-blob layout (`inspect_weight_layout.py`, weight tagging) holds
+      for the *failing* geometries — k=1, stride 2, small `Cin`, `Co` not a multiple of the atom —
+      rather than assuming the dense-conv result transfers.
+- [ ] Test whether the divergence is a **permutation** vs wrong arithmetic: score candidate layouts
+      by cosine (`search_layout.py`), never by tight-tolerance index matching, which FP16 noise
+      (0.08–0.25) makes unsound.
+- [ ] Separate input staging from weight layout: feed the same conv with atom-4 and NCHW inputs and
+      compare against the golden for each.
+- **Gate**: a mechanism that **predicts pass/fail on held-out geometries**, or a documented hard
+      limit with a minimal reproducer. "Still unknown" is not a pass. Either outcome is publishable;
+      the current state is not.
+- **Unblocks**: moving the head and/or proto back to the NPU, and therefore Phase M.
+
+### Phase J — INT8 on the vision path — **max**
+
+INT8 compiles but **submitting wedges the driver globally**, requiring a reboot (§54). Weights are
+not the suspect: on the LLM path INT8 weights were innocent and activation/boundary quantization
+was what collapsed accuracy.
+
+- [ ] Determine whether the wedge is quantization-specific or geometry-specific: submit an INT8
+      **identity/1×1 probe** with the same surface sizes as the failing trunk.
+- [ ] Capture `dmesg` and the ioctl sequence at the wedge; identify the last accepted operation.
+- [ ] Check whether the synthesized `--quant-stats` route (no EsQuant) applies to CNN graphs, and
+      whether §54's "AddOp requires equal scales" is satisfied by the exported graph.
+- [ ] Only after submits are stable: calibration on real images, then mAP.
+- **Gate**: N repeated INT8 submits with no wedge and box mAP drop < 1.0 vs the FP16 board path,
+      **or** a documented driver-level cause with a minimal reproducer. No accuracy number may be
+      quoted from a board that wedged.
+
+### Phase K — Resolution gate: load above 416 — **max**
+
+The head-cut trunk loads and runs at **416** but fails at **512 and 640** with
+`dla_get_sram_address fail` / `dsp_tensor_unfold bad memory type 1`. Two mechanisms were
+hypothesised and **both falsified** (DSP-op-in-SRAM, Resize-split-across-tasks); `--first-level`,
+`--en-must-run-csc=no`, `--insert-blit-ops` all compile and none fixes it. This likely explains the
+vendor's own choice of 416.
+
+- [ ] Bisect the graph by depth at 512 to find the **first** node whose inclusion breaks the load.
+- [ ] Diff EsAAC's SRAM/DDR placement decisions between the 416 and 512 compiles of the same graph.
+- [ ] Sweep 448 / 480 / 512 to find whether the threshold is a size, an alignment, or a tile count.
+- [ ] Test a variant with both `Resize` nodes removed to see whether they are implicated at all.
+- **Gate**: the trigger isolated to a node or attribute, plus either a flag/rewrite that loads at
+      640 or a documented limit. If 640 opens, **re-run the Phase F and G accuracy gates at 640** —
+      the 416 mAP does not transfer.
+
+### Phase L — YOLO26 proper: C2PSA and TopK off the NPU path — **max**
+
+**Scope honesty**: every measured result so far is **yolov8n / yolov8n-seg**. YOLO26 is the chosen
+target (§8.1) and still does not compile: C2PSA attention tiling
+(`curr_w_limit:200 > first_shape[3]=32` from `[1,2,400,32]`) and, for the e2e export, `TopK` shape
+inference (`tensor<*xf32>`).
+
+- [ ] Cut C2PSA out of the NPU graph and run it on DSP/host — its `Softmax` is DSP-only anyway, so
+      the block was never a good NPU citizen.
+- [ ] For the e2e head, replace `TopK` with host-side selection (the host head already does
+      NMS-free top-k), or fall back to the one-to-many export plus host NMS (§3 fallback).
+- [ ] Re-run the op inventory on the rewritten graph and count what falls off the NPU.
+- **Gate**: YOLO26n **detect and seg** running end-to-end with box mAP drop < 1.0 and mask mAP drop
+      < 1.5 against **its own** FP32 reference on the same 100 images. Until then, results must keep
+      saying "yolov8n", not "YOLO26".
+
+### Phase M — DSP lowering, per-stage telemetry, cost attribution — **max** lowering, **flash** runs
+
+The plan's DSP mask matmul was never built; proto and masks run on the P550, so there is currently
+**no proto readback to attribute** and no per-stage timing. Depends on **Phase I**.
+
+- [ ] Emit per-stage telemetry from `vision_session`: `n_submits`, `ms_npu`, `ms_dsp`, `ms_readback`,
+      `ms_post`; surface it in the API response and the UI timing panel (today only `ms`/`queued_ms`).
+- [ ] Move mask assembly to DSP (`libes_onnx_matmul_s8s8.so`), thresholding detections **before**
+      assembly so the matmul covers kept instances only.
+- [ ] If any proto stage returns to the NPU: `Cached` buffer + explicit invalidate, entry-sized
+      surfaces (HW-02/HW-06), and its own INT8 calibration.
+- [ ] Budget the readback honestly: at 640 the proto is **98.6%** of seg e2e readback — **461×**
+      detection e2e (`inventory_seg.json`). At 416 it is 346112 elements. The e2e head's readback
+      advantage does **not** transfer to seg.
+- [ ] Re-run `stress_hw01_vision` for every **new** NPU geometry — immunity is per-geometry and does
+      not carry over from the detection sweep.
+- **Gate**: an attribution table where every millisecond is measured, mask mAP still within 1.5,
+      0 HW-01 failures, and a **recorded decision on whether DSP actually beats 8× P550 here** —
+      it may not, and "we assumed it would" is not a result.
+
+### Phase N — Video, camera, stream concurrency — **flash** (**max** for zero-copy MMZ)
+
+- [ ] `GET /v1/stream/{id}` MJPEG with per-frame telemetry (needs Phase M's telemetry to be useful).
+- [ ] V4L2 / RTSP capture; MMZ zero-copy where the driver allows.
+- [ ] Two concurrent streams, clean client abort, backend-death handling.
+- [ ] Camera/RTSP live view in the UI with FPS and latency, capability-gated like the tasks.
+- **Gate**: two streams sustained on `roma` with per-frame attribution, abort leaves no leaked
+      session, `PORTS_FREE` / `setDevice=0` / clean `dmesg` after teardown. **No FPS claim without
+      measurement** — the NPU lock serializes submits, so streams interleave rather than parallelise.
+
+### Phase O — Test-bench & service completeness — **flash** (**max** for the cold-start diagnosis)
+
+- [ ] **Golden-vs-NPU side-by-side panel**: upload once, show the 3090 FP32 reference beside the
+      board result with per-output cosine, making the differential gate visible instead of a log line.
+- [ ] Variant selector (n / s) — needs a second compiled variant; mind the **62-model/die** residency
+      ceiling (HW-04) when adding loadables.
+- [ ] `yolo26_app` CLI (`--image/--video/--camera`, `--task`), a wrapper over `vision_session`.
+- [ ] `POST /v1/infer` with a `task` field for callers wanting one entry point.
+- [ ] **Cold-start root cause (max)**: the first request stalled past 120 s while the same image ran
+      in 0.878 s from the shell. This is an **observation, not a diagnosis** — warmup and a 504
+      timeout only hide it. Instrument the first submit, compare a cold vs warm process, and check
+      the DSP power-domain transitions seen in `dmesg` around it.
+- **Gate**: the panel shows real measured cosines; an unsupported variant is rejected cleanly; and
+      the cold start is either **explained** or bounded by a measured worst case with the bound
+      stated in the README.
 
 ---
 
