@@ -777,7 +777,10 @@ assembly is 3.14 ms of a 162.7 ms host cost, so the proto convs (159.5 ms) are t
 
 ### Phase N — Video, USB camera, stream concurrency — **flash** (**max** for zero-copy MMZ)
 
-**Status 2026-11-24: NOT STARTED.** No streaming endpoint, no capture source, no UI live view. Board
+**Status 2026-11-24: N1 DONE (§81); N2/N3, concurrency and UI live view NOT built.** `GET /v1/streams`
+and `GET /v1/stream/{name}` serve MJPEG from a file/directory source with per-frame telemetry
+(`X-Frame-Ms/-Detections/-Queued-Ms`), verified on roma: 3 frames, 752.9/743.7/744.6 ms, 6/1/6
+detections, correct terminator, unknown source 404, and server healthy after a client abort. Board
 readiness was checked and is favourable (USB host live, `uvcvideo.ko` ships for the running kernel,
 cv2 built with v4l/v4l2, kernel headers present so `v4l2loopback-dkms` is viable) — but **no camera is
 attached**, so N2 cannot close on hardware. N1 (file/directory source) and N3 (RTSP) are testable
@@ -822,9 +825,10 @@ image. The earlier wording lumped two different things together; they are separa
 
 ### Phase O — Test-bench & service completeness — **flash** (**max** for the cold-start diagnosis)
 
-**Status 2026-11-24: NOT STARTED.** The golden-vs-NPU panel, variant selector, `yolo26_app` CLI and
-`POST /v1/infer` are unbuilt, and the first-request cold-start stall is still an **observation, not a
-diagnosis** — warmup and the 504 timeout only hide it. The existing detect/segment API and UI from
+**Status 2026-11-24: PARTIAL (§82).** `POST /v1/infer` (task field, unknown task 400) and the
+`yolo26_app` CLI are **built and verified** on roma (detect 734.5 ms, segment 917.6 ms with masks).
+The golden-vs-NPU panel and variant selector are unbuilt, and the first-request cold-start stall is
+still an **observation, not a diagnosis** — warmup and the 504 timeout only hide it. The existing detect/segment API and UI from
 Phase H are unchanged and still pass their suites.
 
 
