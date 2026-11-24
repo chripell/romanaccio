@@ -4939,3 +4939,46 @@ Next probe: add SiLU to the 80-channel single conv (`--layers 2 --silu` gives Co
 one at a time. That is a three-way ablation, not an open search.
 
 Head remains on the CPU; shipped path untouched.
+
+---
+
+## 70. ABLATION CONCLUDES: the trained WEIGHT VALUES break the conv — not geometry, SiLU, or input
+
+`build_conv_silu.py` emits Conv+SiLU at 80 channels over the full 2×2 of (weights, input), each with
+its own ORT golden. All four compile exit 0, `has no graph` = 0. rel-L2 at **atom-4**:
+
+| variant | weights | input | rel-L2 | max_abs | verdict |
+| :--- | :--- | :--- | ---: | ---: | :--- |
+| `rr` | random | random | **0.00055** | 0.0039 | **PASS** |
+| `rR` | random | **REAL** | **0.00052** | 0.0039 | **PASS** |
+| `Rr` | **REAL** | random | **0.46246** | 99.50 | **FAIL** |
+| `RR` | **REAL** | **REAL** | **0.39609** | 116.13 | **FAIL** |
+
+`RR` reproduces `c31_s1`'s **0.39609 / 116.1289** exactly — the positive control confirms this probe
+is measuring the same fault as the real branch, not a new one.
+
+**Conclusions, each by elimination with a control:**
+- **SiLU is innocent** — `rr` (Conv+Sigmoid+Mul, random) is exact.
+- **Real input statistics are innocent** — `rR` fed the real post-SiLU activations is exact.
+- **The trained weights are the trigger** — `Rr` fails with a plain N(0,1) input.
+- Combined with §67–§69: **not Ci, not fusion, not width, not grid, not layout, not activation.**
+
+Output dynamic range is the visible correlate: random weights give max ≈ 5, the real weights give
+**107–124**. That is well inside FP16's range, so this is not output overflow; it points at precision
+loss in the weight representation or the accumulation, and it is now a *measured* direction rather
+than the guess that §59 retracted.
+
+### 70.1 What this means for the head placement
+
+The CPU head decision is now supported by a **valid** measurement for the first time. §58.4's
+original evidence was a mis-staged harness (§65), and §59's replacement was vacuous — but the
+conclusion survives on new grounds: with these trained weights the FP16 array loses ~40% relative
+L2 on this conv, which destroys detections (§66).
+
+**Next probe (cheap, no new geometry):** scale the real weights by 1/2, 1/4, 1/8 and re-measure. If
+error falls with magnitude, the mechanism is FP16 weight/accumulation precision and a per-branch
+rescale becomes a candidate fix — noting §58.7 tried rescaling and its supporting measurement was
+partly vacuous, so it deserves a clean retry. If error is magnitude-independent, the weights are
+hitting something structural and the CPU head is the right permanent answer.
+
+Head remains on the CPU. Shipped detect/segment path untouched throughout Phases I/M.
