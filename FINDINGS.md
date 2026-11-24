@@ -3695,3 +3695,42 @@ because a channel-tagged input is spatially uniform.
 P4/P5 and all dense convs fail. The next probe must break the spatial uniformity: use **h/w tags**
 with a *single* nonzero weight at a non-centre tap and a non-diagonal ci, so tap and ci addressing
 can be observed independently.
+
+### 55.13 SOLVED for conv graphs: the input must be contiguous channel-atom-4, output is NCHW
+
+**The fix.** Single-weight probes with a **w-tagged** input (value = w index) broke the spatial
+uniformity that had hidden this. Read as **plain NCHW**, the outputs were:
+
+| probe | nonzero channel | mid-row values | correct would be |
+| :--- | :--- | :--- | :--- |
+| `w[co=0,ci=1,kh=1,kw=2]` | **0** ✓ | 5, 9, 13, 17, … = **4w+5** | w+1 |
+| `w[co=0,ci=2,kh=0,kw=0]` | **0** ✓ | 0, 2, 6, 10, … = **4w−2** | w−1 |
+| `w[co=1,ci=0,kh=2,kw=1]` | **1** ✓ | 0, 4, 8, 12, … = **4w** | w |
+
+The output **channel is correct** and the layout here is **plain NCHW** — the earlier `undo` was
+misreading it. The value `4w + ci` shows the hardware indexes the input as
+`4*(w + kw−1) + ci`, i.e. it expects the input **interleaved in channel atoms of 4**, while we were
+feeding NCHW. The "channel collapse" of §55.11–12 was this same mis-indexing seen through a
+spatially-uniform input, not a hardware defect.
+
+**Verified fix — feed the input as contiguous `[C/4, H, W, 4]`, read the output as plain NCHW:**
+
+| graph | Ci | cosine | distance |
+| :--- | ---: | ---: | ---: |
+| dense 3×3 | 4 | **0.99999992** | 7.8e-08 |
+| dense 3×3 | 8 | **0.99999992** | 8.4e-08 |
+| dense 3×3 | 16 | **0.99999993** | 7.4e-08 |
+| dense 3×3 | 32 | **0.99999992** | 7.9e-08 |
+| dense 3×3 | 64 | **0.99999993** | 7.5e-08 |
+| dense 64→64 | 64 | **0.99999992** | 7.8e-08 |
+
+All **far inside the 0.01 gate**, versus 0.17–0.44 before. Reproduce with
+`npz_to_bins.py export --in-atom 4` then `probe_vision_infer`, comparing the output as NCHW.
+
+**Boundary condition**: a **C=3 image input stays NCHW** — feeding the trunk NHWC made P3 *worse*
+(0.786 vs 0.998), consistent with 3 being below the atom width.
+
+**Still open**: the full `yolov8n_416_trunk` P4/P5. Best contiguous-atom search over
+A ∈ {4,8,16,32,64,128,256} gives P3 0.99821 (A=16, passes), P4 0.62366, P5 0.04409. So the trunk's
+internal multi-layer path is a separate remaining problem; the single-conv input convention is now
+solved and verified.

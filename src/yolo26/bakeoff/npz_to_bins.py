@@ -60,6 +60,12 @@ def main() -> int:
     e.add_argument("--index", type=int, default=0)
     e.add_argument("--out-dir", type=Path, required=True)
     e.add_argument("--dtype", default="float16", choices=["float16", "float32"])
+    e.add_argument("--in-atom", type=int, default=0,
+                   help="Write the INPUT in contiguous channel-atom layout [C/A,H,W,A] instead of "
+                        "NCHW. THIS IS THE FIX for multi-channel conv inputs: with --in-atom 4 the "
+                        "dense convs reach cosine 0.99999992 (distance ~8e-8) against the golden, "
+                        "versus 0.17-0.44 with an NCHW input. Output is then plain NCHW. "
+                        "C=3 image inputs stay NCHW (below the atom width).")
     e.add_argument("--onnx", type=Path, default=None,
                    help="compiled graph; its output list defines which arrays and what order")
 
@@ -82,7 +88,16 @@ def main() -> int:
     if args.cmd == "export":
         args.out_dir.mkdir(parents=True, exist_ok=True)
         dt = np.dtype(args.dtype)
-        x = z[inp].astype(dt)
+        x = z[inp]
+        if args.in_atom:
+            if x.ndim != 4 or x.shape[0] != 1:
+                raise SystemExit(f"--in-atom needs 1,C,H,W, got {x.shape}")
+            _, C, H, Wd = x.shape
+            A = args.in_atom
+            if C % A:
+                raise SystemExit(f"C={C} not divisible by --in-atom {A}")
+            x = np.ascontiguousarray(x[0].reshape(C // A, A, H, Wd).transpose(0, 2, 3, 1))
+        x = x.astype(dt)
         (args.out_dir / "input.bin").write_bytes(x.tobytes())
         names = []
         for i, k in enumerate(outs):
