@@ -5437,3 +5437,41 @@ An earlier comparison in this investigation was **invalid and discarded**: the p
   quantize-on-stage / dequantize-on-read using the table's `int8_step` (= threshold/127).
 - **Not implemented**, so J's gate (N stable INT8 submits with box mAP drop < 1.0) is **not met**.
   This is bounded runtime work, not a hardware or compiler limit — unlike Phase L's blocker.
+
+---
+
+## 80. Phase J — INT8 IO implemented and verified; a separate INT8 accuracy gap remains
+
+Implemented the §79 fix in `vision_session`: manifest `io_bytes 1`, `in_scale S`, and per-output
+`scale S`. Input is quantized on stage (`round(x/S)` clamped to ±127), output is dequantized into an
+FP16 view so the dump, golden check and head keep one representation.
+
+Steps taken from the table itself (`q_real.json`, calibrated on the actual input):
+`x` threshold 6.4609 → step **0.0508735**, `y` threshold 11.7235 → step **0.0923114**.
+
+| run | result |
+| :--- | :--- |
+| INT8, `io_bytes 1` + scales | submits **0.509 ms**, output **finite, non-degenerate**, 43264 B |
+| **FP16 control**, same graph/input/golden | **distance 8.0136e-08 PASS** |
+| INT8 accuracy vs FP32 golden | cos **0.67522**, rel-L2 **0.80565**, max_abs 9.65 |
+| INT8 atom sweep 0 / 4 / 16 | 0.80565 / 0.85665 / 0.87862 — atom 0 best, none pass |
+
+**So the IO bug is fixed and proven fixed**: the surface is the right size, the values are finite,
+and the FP16 path on the identical graph/input/golden still passes at 8e-08. The earlier
+"non-finite output" and the driver's `224 != 112` size rejection are both gone.
+
+**What remains is a distinct accuracy problem**: INT8 rel-L2 **0.806** is far too large for
+per-tensor absmax weight quantization of this conv (weight step 0.002218 on a 0.2817 range), and the
+atom sweep does not fix it. Cause **not isolated**. Candidates not yet tested: per-channel output
+scaling, an INT8-specific output channel order, and the accumulator's requantization shift.
+
+An earlier "FP16 regression control" in this investigation was **invalid** — it reused the INT8
+manifest against the INT8 model with FP16 sizing, i.e. the known-bad configuration. Redone against
+the real FP16 loadable, it passes. The bad number is not used.
+
+### 80.1 Phase J status
+
+- "INT8 wedges the driver" — **withdrawn**, not reproduced (§79).
+- INT8 IO sizing/quantization — **implemented and verified**.
+- **Gate NOT met**: box mAP drop < 1.0 cannot be assessed while a single INT8 conv is at 0.806
+  rel-L2. The remaining work is to isolate that accuracy gap, not to fix IO again.

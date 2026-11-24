@@ -70,7 +70,12 @@ struct OutSpec {
     float post_scale = 0.0f;   // 0 = none
     int post_silu = 0;
     int depth = 0;             // dependency level, filled by read_manifest
-    size_t bytes() const { return static_cast<size_t>(C) * H * W * 2; }
+    // EsAAC --quant-stats loadables declare 1 byte/element; FP16 builds declare 2. Sizing an
+    // INT8 surface as FP16 makes the descriptor exactly 2x too big and the driver rejects it
+    // (`io_tensor_size 224 != tensor_size 112`) -- FINDINGS §79.
+    int io_bytes = 2;
+    float out_scale = 0.0f;   // int8 -> float multiplier (table int8_step); 0 = leave as FP16
+    size_t bytes() const { return static_cast<size_t>(C) * H * W * io_bytes; }
 };
 
 struct Manifest {
@@ -80,6 +85,8 @@ struct Manifest {
     // the input into garbage (FINDINGS §65 — this alone explained every "NPU conv divergence").
     // `in_staged 1` declares the file is already in atom-`in_atom` layout and skips the transform.
     int in_staged = 0;
+    int io_bytes = 2;      // 1 for INT8 loadables
+    float in_scale = 0.0f; // float -> int8 divisor (table int8_step)
     std::string input_path;
     int in_C = 0, in_H = 0, in_W = 0;
     std::vector<OutSpec> outs;
@@ -99,11 +106,21 @@ Manifest read_manifest(const std::string &path) {
             ss >> m.in_atom;
         } else if (key == "in_staged") {
             ss >> m.in_staged;
+        } else if (key == "io_bytes") {
+            ss >> m.io_bytes;
+        } else if (key == "in_scale") {
+            ss >> m.in_scale;
         } else if (key == "input") {
             ss >> m.input_path >> m.in_C >> m.in_H >> m.in_W;
         } else if (key == "out") {
             OutSpec o;
             ss >> o.name >> o.path >> o.C >> o.H >> o.W;
+            std::string kw2;
+            while (ss >> kw2) {
+                if (kw2 == "scale") { if (!(ss >> o.out_scale)) {
+                    std::printf("FAIL: out scale needs a value\n"); std::exit(1); } }
+                else { std::printf("FAIL: unknown out option '%s'\n", kw2.c_str()); std::exit(1); }
+            }
             m.outs.push_back(o);
         } else if (key == "chain") {
             // chain NAME MODEL C H W from SRC atom A [scale R [silu]]
@@ -131,6 +148,7 @@ Manifest read_manifest(const std::string &path) {
         std::printf("FAIL: manifest needs an input and at least one out\n");
         std::exit(1);
     }
+    for (auto &o : m.outs) o.io_bytes = m.io_bytes;
     for (const auto &o : m.outs) {
         if (o.from.empty()) continue;
         const OutSpec *src = nullptr;
@@ -299,9 +317,11 @@ int main(int argc, char **argv) {
         std::printf("FAIL: set_device(%d)\n", die); return 1;
     }
 
-    const size_t in_bytes = static_cast<size_t>(m.in_C) * m.in_H * m.in_W * 2;
+    const size_t in_bytes = static_cast<size_t>(m.in_C) * m.in_H * m.in_W * m.io_bytes;
+    // The file on disk is always FP16; an INT8 surface is produced by quantizing it here.
     std::vector<uint16_t> raw;
-    if (!read_file(m.input_path, raw, in_bytes)) return 1;
+    if (!read_file(m.input_path, raw,
+                   static_cast<size_t>(m.in_C) * m.in_H * m.in_W * 2)) return 1;
     if (m.in_staged && m.in_atom <= 0) {
         std::printf("FAIL: in_staged 1 needs in_atom > 0 to say which layout the file is in\n");
         return 1;
@@ -326,7 +346,20 @@ int main(int argc, char **argv) {
     }
     void *in_va = drv.mem_mmap(in_fd, (in_bytes + 4095) & ~4095ull, CacheMode::Cached);
     if (!in_va) { std::printf("FAIL: mem_mmap input\n"); return 1; }
-    std::memcpy(in_va, raw.data(), in_bytes);
+    if (m.io_bytes == 1) {
+        if (m.in_scale <= 0.0f) {
+            std::printf("FAIL: io_bytes 1 needs in_scale > 0 (the table's int8_step)\n"); return 1;
+        }
+        int8_t *q = static_cast<int8_t *>(in_va);
+        for (size_t i = 0; i < raw.size(); ++i) {
+            float v = h2f(raw[i]) / m.in_scale;
+            v = std::max(-127.0f, std::min(127.0f, std::round(v)));
+            q[i] = static_cast<int8_t>(v);
+        }
+        std::printf("input quantized to INT8 (step %g)\n", m.in_scale);
+    } else {
+        std::memcpy(in_va, raw.data(), in_bytes);
+    }
     drv.mem_flush_cache(in_fd);   // flush AFTER staging, BEFORE submit (§44 write-back)
 
     // Load and prepare EVERY loadable before submitting any. Submitting-then-unloading in a loop
@@ -463,8 +496,19 @@ int main(int argc, char **argv) {
             std::printf("  %-6s host x%g%s %.4f ms\n", o.name.c_str(), o.post_scale,
                         o.post_silu ? "+SiLU" : "", post_ms);
         }
-        const uint16_t *p = static_cast<const uint16_t *>(L.va);
-        const size_t n = o.bytes() / 2;
+        // INT8 surfaces are dequantized into an FP16 view so the dump, the golden check and the
+        // head all keep working on one representation (§79).
+        std::vector<uint16_t> deq;
+        if (o.io_bytes == 1) {
+            const size_t ne = static_cast<size_t>(o.C) * o.H * o.W;
+            const int8_t *q = static_cast<const int8_t *>(L.va);
+            deq.resize(ne);
+            const float sc = o.out_scale > 0.0f ? o.out_scale : 1.0f;
+            for (size_t i = 0; i < ne; ++i) deq[i] = f2h(static_cast<float>(q[i]) * sc);
+        }
+        const uint16_t *p = o.io_bytes == 1 ? deq.data()
+                                           : static_cast<const uint16_t *>(L.va);
+        const size_t n = static_cast<size_t>(o.C) * o.H * o.W;
         bool any = false, finite = true;
         for (size_t i = 0; i < n; ++i) {
             float v = h2f(p[i]);
@@ -477,7 +521,7 @@ int main(int argc, char **argv) {
             std::printf("FAIL: cannot write %s (does --out-dir exist?)\n", dump.c_str());
             ++failures;
         } else {
-            df.write(reinterpret_cast<const char *>(p), static_cast<std::streamsize>(o.bytes()));
+            df.write(reinterpret_cast<const char *>(p), static_cast<std::streamsize>(n * 2));
             df.close();
         }
         if (!any || !finite) {
