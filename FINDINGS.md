@@ -3100,6 +3100,12 @@ engine assigned**. `--log-level=info --log-std` does not name the offending op. 
 **second, distinct** blocker beyond tiling, still unresolved; YOLOv8's trunk at 416 compiles and
 runs (§53.6). Isolating that unmapped op is the next step for YOLO26 specifically.
 
+**Isolated: the blocker is C2PSA itself, not YOLO26.** Cutting before `/model.10/` (the first C2PSA)
+gives a 118-node YOLO26n backbone at 416 that **compiles exit 0 and runs on silicon:
+2.0256 ms = 493.68 FPS**. So YOLO26's conv graph is entirely NPU-compatible; only its two attention
+blocks fail to map. The actionable path is therefore to run C2PSA **off the NPU** (host or DSP
+islands around `model.10` and `model.22`), not to abandon the model.
+
 ### 53.4 Cutting the head works — and the nano model is NOT dispatch-bound
 
 `cut_graph.py --cut-before /model.22/` on yolov8n: 167 live nodes, 3 feature-map outputs
@@ -3148,10 +3154,11 @@ until the trigger is isolated; do not assume a larger input is merely slower.
 
 ### 53.6 First open-compiled YOLO loadables running on silicon
 
-Two working points, both FP16, Die 0, `-r 30`, compiled by us from stock Ultralytics weights:
+Three working points, all FP16, Die 0, `-r 30`, compiled by us from stock Ultralytics weights:
 
 | Loadable | Input | Nodes / Conv | GFLOPs | avg ms | FPS |
 |---|---|---|---:|---:|---:|
+| **yolo26n backbone** (C2PSA cut) | **416** | 118 live | — | **2.0256** | **493.68** |
 | yolov8n **full trunk** (backbone+neck, head cut) | **416** | 167 live | — | **2.9023** | **344.55** |
 | yolov8n backbone only | 640 | 99 / 27 | **3.156** | 4.5721 | 218.72 |
 
