@@ -609,7 +609,7 @@ These phases exist so that debt is scheduled rather than forgotten.
 | **K** | Resolution gate: load above 416 | — | **max** |
 | **L** | YOLO26 proper — C2PSA/TopK off the NPU path | — | **max** |
 | **M** | DSP lowering, per-stage telemetry, cost attribution | **I** | **max** lowering, **flash** runs |
-| **N** | Video / camera / stream concurrency | — | **flash** (**max** for zero-copy MMZ) |
+| **N** | Video / **USB UVC camera** / stream concurrency | — (N2 needs a webcam) | **flash** (**max** for zero-copy MMZ) |
 | **O** | Test-bench & service completeness | — | **flash** (**max** for cold-start diagnosis) |
 
 **Ordering.** I is the keystone: it decides whether the head/proto can ever return to the NPU, and
@@ -714,15 +714,43 @@ The plan's DSP mask matmul was never built; proto and masks run on the P550, so 
       0 HW-01 failures, and a **recorded decision on whether DSP actually beats 8× P550 here** —
       it may not, and "we assumed it would" is not a result.
 
-### Phase N — Video, camera, stream concurrency — **flash** (**max** for zero-copy MMZ)
+### Phase N — Video, USB camera, stream concurrency — **flash** (**max** for zero-copy MMZ)
 
-- [ ] `GET /v1/stream/{id}` MJPEG with per-frame telemetry (needs Phase M's telemetry to be useful).
-- [ ] V4L2 / RTSP capture; MMZ zero-copy where the driver allows.
+"Camera" here means **a live capture source feeding the same pipeline**, as opposed to one uploaded
+image. The earlier wording lumped two different things together; they are separated below.
+
+**Board facts, checked 2026-11-24 — no camera is attached:**
+- `/dev/video*` does **not** exist and no media modules are loaded. Nothing is plugged in.
+- USB host is live (USB2 + USB3 root hubs, external hubs enumerated).
+- **`uvcvideo.ko` ships for the running kernel** `6.6.92-eic7x-2025.07`
+  (`/lib/modules/.../kernel/drivers/media/usb/uvc/uvcvideo.ko`), so a USB UVC webcam is a
+  plug-in-and-`modprobe` away — **not** a kernel rebuild.
+- Board `cv2 4.6.0` is built with **v4l/v4l2 YES**, FFMPEG YES, GStreamer 1.24.1 — so both V4L2
+  capture and RTSP ingest are available without new dependencies.
+- `linux-headers-6.6.92-eic7x-2025.07` **is installed** and `v4l2loopback-dkms` is available in apt,
+  so a synthetic V4L2 device can be built for hardware-free testing.
+
+**Capture sources, in the order they should be built:**
+- [ ] **N1 — file/directory source (no hardware, no kernel module).** `cv2.VideoCapture(<path>)` or
+      a looping image directory. This exercises streaming, telemetry, backpressure and abort
+      end-to-end today; every later source is then just a different `open()`.
+- [ ] **N2 — USB UVC via V4L2** (`/dev/videoN`). Enumerate devices and their formats; pick the
+      closest native resolution and let the existing letterbox handle the rest. Prefer MJPEG over
+      YUYV at higher resolutions — YUYV often caps USB2 bandwidth. **Requires a physical webcam.**
+- [ ] **N3 — RTSP/network camera** via the FFMPEG/GStreamer backend. Optional; no hardware needed to
+      test against a synthetic server, but it adds latency/jitter behaviour the USB path does not.
+- [ ] `GET /v1/stream/{id}` MJPEG out, with per-frame telemetry (needs Phase M to be attributable).
 - [ ] Two concurrent streams, clean client abort, backend-death handling.
-- [ ] Camera/RTSP live view in the UI with FPS and latency, capability-gated like the tasks.
+- [ ] UI live view with FPS and latency, **capability-gated**: with no `/dev/video*` the camera
+      option must be absent or disabled, never a button that fails on click.
+- [ ] MMZ zero-copy capture where the driver allows — only after the simple path is measured, since
+      it is the part most likely to cost silicon time.
 - **Gate**: two streams sustained on `roma` with per-frame attribution, abort leaves no leaked
       session, `PORTS_FREE` / `setDevice=0` / clean `dmesg` after teardown. **No FPS claim without
       measurement** — the NPU lock serializes submits, so streams interleave rather than parallelise.
+- **Hardware gate (N2 only)**: cannot be closed until a USB webcam is attached. N1 and N3 are
+      fully testable now; do not mark N2 done on a loopback device alone, because loopback proves
+      the V4L2 plumbing but not UVC format negotiation or USB bandwidth behaviour.
 
 ### Phase O — Test-bench & service completeness — **flash** (**max** for the cold-start diagnosis)
 
