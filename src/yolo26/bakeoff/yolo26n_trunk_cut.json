@@ -1,0 +1,40 @@
+{
+  "src": "/run/host-wayland/simulator-ipc/yolo26_work/yolo26n_default_op13.onnx",
+  "out": "/run/host-wayland/simulator-ipc/yolo26_work/yolo26n_trunk.onnx",
+  "cut_before": "/model.23/",
+  "nodes_kept": 289,
+  "nodes_removed": 79,
+  "removed_modules": {
+    "/model.23": 79
+  },
+  "new_outputs": [
+    {
+      "name": "/model.16/cv2/act/Mul_output_0",
+      "shape": [
+        1,
+        64,
+        80,
+        80
+      ]
+    },
+    {
+      "name": "/model.19/cv2/act/Mul_output_0",
+      "shape": [
+        1,
+        128,
+        40,
+        40
+      ]
+    },
+    {
+      "name": "/model.22/cv2/act/Mul_output_0",
+      "shape": [
+        1,
+        256,
+        20,
+        20
+      ]
+    }
+  ],
+  "new_output_elements": 716800
+}

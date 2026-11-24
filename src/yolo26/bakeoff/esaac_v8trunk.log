@@ -1,0 +1,372 @@
+[EsAAC] Model compiling for npu with shape:1,3,640,640
+[EsAAC] Model frontend parsing time: 116ms:671us
+return false 0
+return false 0
+return false 0
+return false 0
+return false 0
+return false 0
+return false 0
+return false 0
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 69
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 4096
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 35
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 2048
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 35
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 2048
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 17
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 10752
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 17
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 8192
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 69
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 9216
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 35
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 2048
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 35
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 2048
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 17
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 10752
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 17
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 8192
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 67
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 8192
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 34
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 4096
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 34
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 4096
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 17
+
+DSP_COMPILER [INFO]:tile_size is: 122<<NULL ATTRIBUTE>>
+<<NULL ATTRIBUTE>>
+88
+
+DSP_COMPILER [INFO]:tail_size is: 8192
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 17
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 8192
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 17
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 8192
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 17
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 8192
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 34
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 4096
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 17
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 8192
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 17
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 8192
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 9
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 4096
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]:tile_h : 2
+
+DSP_COMPILER [INFO]:data_size_id = 1, tile_h: 2 
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 17
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 8192
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 17
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 8192
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]:tile_h : 2
+
+DSP_COMPILER [INFO]:data_size_id = 1, tile_h: 2 
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 34
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 4096
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 17
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 8192
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 17
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 8192
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 34
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 4096
+
+DSP_COMPILER [INFO]:Copy the lut table difatal: not a git repository (or any parent up to mount point /)
+Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).
+rectly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 17
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 8192
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+DSP_COMPILER [INFO]: LUT_ACT_CONFIG_S size is 0x80
+
+DSP_COMPILER [INFO]:tile_num is: 17
+
+DSP_COMPILER [INFO]:tile_size is: 12288
+
+DSP_COMPILER [INFO]:tail_size is: 8192
+
+DSP_COMPILER [INFO]:Copy the lut table directly from memory.
+
+DSP_COMPILER [INFO]:emit kernel library name is lut_act_f16f16
+
+[EsAAC] Model backend processing for npu with shape: time:12s:302ms:70us
+[EsAAC] Model compilation completed total time: 12s:591ms:786us

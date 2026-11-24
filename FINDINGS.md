@@ -3051,3 +3051,93 @@ During Milestone 16 evaluation on unseen multi-line Python code prompts (`"Can y
 
 
 
+
+---
+
+## 53. Vision Phase 0 — Stock Ultralytics ONNX Does Not Compile with EsAAC; First Open-Compiled YOLO Loadable on Silicon (`218.7 FPS` backbone)
+
+Measured 2026-11-24 on `roma` + the `simulator` container, executing `src/yolo26/PLAN.md` Phase 0.
+Tools: `src/yolo26/bakeoff/{export_and_inventory.py,cut_graph.py}`; evidence JSON alongside them.
+
+### 53.1 Vendor anchor re-measured — the old number still holds
+
+`es_run_model -d 0 -m end2endyolov3s416_batch1_int8_npu_b1.model -r 50`:
+**min 15.8232 / max 16.3042 / avg 15.8695 ms = 63.01 FPS** (recorded §1 value: 15.93 ms). With the
+graph-counted **65.864 GFLOPs** (`src/yolo26/bakeoff/vendor_anchor.json`, 0 unresolved nodes) that is
+**4.15 TFLOP/s = 41.5% of one die's INT8 peak**.
+
+### 53.2 Three independent EsAAC frontend failures on stock Ultralytics exports
+
+All exported at **opset 13, static 1×3×640×640, simplify=True** (ultralytics 8.4.218):
+
+| Graph | EsAAC result | Fatal |
+|---|---|---|
+| `yolo26n` e2e (`nms=False`) | abort | `EhloInferShapePass.cc:191 unable to infer shape` on **TopK** → `tensor<*xf32>` |
+| `yolo26n` default | abort | `EhloLowerPass.cc:33 Check failed: input_shape[input_dim] > 1` (broadcast) |
+| `yolo11n` default | abort | **same** broadcast check |
+| `yolov8n` default | abort | **same** broadcast check |
+| vendor `yolov3_sim_extract_416_notranspose_noreshape` | **exit 0** | — |
+
+So the broadcast failure is **not YOLO26-specific** — it is common to every stock Ultralytics export.
+`--enable-uosp` names the node: **`/model.22/Mul_2`** (v8) and **`/model.23/Mul_2`** (26), i.e. the
+**Detect head**. `--fix-shape` moves the failure later (`tiling_pass_gen_policy.cc:2796 result.size() == 4`).
+The vendor filename — *extract, notranspose, noreshape* — is the hint: **the vendor preprocesses the graph**.
+
+### 53.3 YOLO26/YOLO11 have an extra blocker: C2PSA attention tiling
+
+After cutting the Detect head, `yolov8n` trunk compiles but `yolo26n` trunk still aborts:
+`tiling_pass_helper.cc:2216 Check failed: curr_w_limit>0 && curr_w_limit<=first_shape[3] curr_w_limit:200 first_shape[3]=32`.
+The offending tensors are the **C2PSA attention** reshapes `[1, 2, 400, 32]`
+(`/model.10/m/m.0/attn/Transpose_output_0`, `/model.22/m.0/m.0.1/attn/Transpose_output_0`).
+`--mapper-opt=0/1` does not help. **YOLOv8 has no C2PSA and does not hit this.**
+
+### 53.4 Cutting the head works — and the nano model is NOT dispatch-bound
+
+`cut_graph.py --cut-before /model.22/` on yolov8n: 167 live nodes, 3 feature-map outputs
+(`[1,64,80,80]`, `[1,128,40,40]`, `[1,256,20,20]`). EsAAC **exit 0 in 12.59 s**, `has no graph` count **0**.
+`eswin-sim --info`: **Tasks/Submodels = 2** (one SYSTEM 19.27 MiB, one SRAM 4.00 MiB), 106 blobs,
+6.24 MiB FP16 loadable, SPRAM 100%.
+
+**This refutes the Phase 0 hypothesis.** 167 ONNX nodes fuse into **2 submodels**, so per-submit
+overhead is not what limits a nano detector. The binding constraints are *compiler op coverage*
+and *DSP placement*, not dispatch count.
+
+### 53.5 But the trunk will not load: DSP op inside the SRAM task
+
+`es_run_model` on the trunk: `ES_NPU_LoadModelFromFile` returns −1, and `dmesg` shows:
+
+```
+[NPU][DRIVER][ERROR](read_input_address:196) dla_get_sram_address fail
+[NPU][DRIVER][ERROR](dsp_tensor_unfold:220) dsp_tensor_unfold 220 bad memory type 1
+[NPU][DRIVER][ERROR](resolve_dsp_data:584) err:get dsp flat1 len failed!
+[NPU][DRIVER][ERROR](create_executor:895) Failed to resolve dsp, ret = -1.
+```
+
+**Bisected**: the trunk places `_model.13_Resize` in the **SRAM** task (and `_model.10_Resize` in the
+SYSTEM task). Compiling backbone-only — cut before `/model.10/`, so **no Resize at all** — loads and
+runs cleanly. So a **DSP op resident in an SRAM-interfaced task** is the blocker, not FP16 and not
+the graph shape: a control compile of the *vendor* YOLOv3 ONNX with the same `--gen-fp16-model=yes`
+loads and runs (**38.5140 ms, 25.96 FPS**, vs vendor INT8 15.87 ms → FP16 ≈ **2.4× slower**).
+
+### 53.6 First open-compiled YOLO loadable running on silicon
+
+`yolov8n` backbone (cut before `/model.10/`), FP16, 640×640, Die 0, `-r 30`:
+**min 4.5331 / max 4.9571 / avg 4.5721 ms = 218.72 FPS**.
+Graph census after reachability pruning: **99 nodes, 27 Conv, 1,577,779,200 MACs = 3.156 GFLOPs,
+0 unresolved**. ⇒ **0.69 TFLOP/s = 13.8% of one die's FP16 peak** (4.99 TFLOPS).
+
+Compare §53.1: the *large* INT8 YOLOv3 reaches 41.5% of INT8 peak. A small FP16 graph reaches far
+less of its own roofline — but 218 FPS absolute is ample. **Utilization does not transfer across
+model size or precision; only absolute measured latency does.**
+
+### 53.7 Consequences for the vision port
+
+- The real work is a **graph-normalization / island-splitting pass**, not the model choice: NPU conv
+  islands joined by host/DSP glue for Resize, attention and the detection head. This is what the
+  vendor's *extract* graph already embodies.
+- **YOLO26 costs one more blocker than YOLOv8** (C2PSA tiling). Choosing YOLO26 is still defensible
+  on accuracy/FLOPs, but the attention must be moved off the NPU path or re-expressed.
+- `cut_graph.py` must **prune unreachable nodes** after a mid-graph cut, or any node/arithmetic
+  census taken from the file is inflated (it silently counted a dead neck once before this was fixed).
+- EsAAC writes to **`<cwd>/model_files/`**, not `/tmp/model_files/`, when invoked from a working
+  directory — refining the earlier note.

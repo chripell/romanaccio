@@ -74,16 +74,15 @@ Applying that same effective rate gives a **compute-only floor**:
 | YOLO26s | 20.749 | **5.02 ms** | 199 |
 | YOLO11n | 6.512 | 1.58 ms | 632 |
 
-**These floors are almost certainly not achievable for the nano model, and the plan does not claim
-they are.** A 41%-utilization figure was measured on a *large* model with 246 nodes and 75 convs
- amortising per-submit cost over heavy arithmetic. YOLO26n has **384 nodes / 102 convs** and 12× less
-arithmetic per node, so fixed costs dominate: per-loadable submit overhead, DMA setup, cache
-maintenance (HW-02), and 4 DSP dispatches + 24 unlisted ops per frame. The YOLO11 draft's error was
-assuming compute-bound behaviour transfers down the size curve.
+**These floors are not predictions, and Phase 0 has now tested the reasoning behind them.** The
+original worry was that fixed per-submit costs would dominate a nano graph. **That mechanism was
+wrong**: EsAAC fuses a 167-node trunk into **2 submodels** (FINDINGS §53.4), so dispatch count is
+small. What actually limits a nano detector here is **compiler op coverage and DSP placement** —
+stock exports do not compile at all, and a DSP op in an SRAM task will not load (§53.2–53.5).
 
-**Therefore Phase 0 measures the overhead before any FPS is promised.** The realistic expectation
-is that YOLO26**s** lands closer to its compute floor than YOLO26**n** does, and that the interesting
-engineering is in *reducing dispatch count*, not in TOPS.
+The measured small-graph point is now available: yolov8n backbone, FP16 @640, **4.5721 ms =
+218.72 FPS** at **13.8% of one die's FP16 peak** — far below the large INT8 model's 41.5%, yet ample
+in absolute terms. **Do not carry a utilization percentage across model size or precision.**
 
 ### 1.3 Feasibility verdict
 
@@ -275,14 +274,40 @@ Model-tier guidance follows the standing convention: **flash** for mechanical st
 subtle error costs silicon time.
 
 ### Phase 0 — Overhead characterisation (the gate the old plan lacked) — **max**
-- [ ] Compile a trivial 1-conv loadable and measure **per-submit cost** end to end on `roma`
-      (master time vs driver time, the FINDINGS §40.1 method).
-- [ ] Compile YOLO26n backbone-only and count **loadables**, resident models/die, and total submit
-      time vs total arithmetic time.
-- [ ] Re-measure the vendor YOLOv3 anchor to confirm the 15.93 ms figure still holds on today's
-      kernel/driver (do not trust a months-old number).
-- **Gate**: a written cost model `T_frame ≈ N_submits × t_submit + GFLOPs/4.13e12 + t_DSP + t_readback`
-  with every term measured. **Only then** publish an FPS target.
+- [x] Re-measure the vendor YOLOv3 anchor: **15.8695 ms / 63.01 FPS** (recorded 15.93) — holds.
+- [x] Compile a real detector trunk and count **loadables/submodels**: 167 ONNX nodes → **2 submodels**.
+- [x] Measure absolute latency of an open-compiled loadable on silicon (below).
+- **Gate**: a written cost model with every term measured. **Only then** publish an FPS target.
+
+#### PHASE 0 RESULT — executed 2026-11-24, and it refuted this phase's own hypothesis
+
+Full evidence: **`FINDINGS.md` §53**. Summary of what changed:
+
+1. **Stock Ultralytics ONNX does not compile with EsAAC — at any version.** Three independent
+   failures: Detect-head **broadcast** (`EhloLowerPass.cc:33 input_shape[dim] > 1`, named
+   `/model.22/Mul_2` on v8 and `/model.23/Mul_2` on 26 via `--enable-uosp`); **C2PSA attention
+   tiling** (`curr_w_limit:200 > first_shape[3]=32`, from `[1,2,400,32]`); and **TopK** shape
+   inference (`tensor<*xf32>`, YOLO26 e2e only). The vendor's YOLOv3 ONNX compiles because it is
+   pre-processed — its filename literally says *extract, notranspose, noreshape*.
+2. **The nano model is NOT dispatch-bound.** Cutting the Detect head lets yolov8n's 167-node trunk
+   compile (exit 0, 12.59 s, `has no graph` = 0) into **2 submodels**. So §1.2's warning that fixed
+   per-submit costs would dominate was **wrong in its mechanism**: EsAAC fuses aggressively. The
+   real constraints are *compiler op coverage* and *DSP placement*.
+3. **New blocker found: a DSP op inside an SRAM task will not load.** The trunk places
+   `_model.13_Resize` in the SRAM task; the driver rejects it
+   (`dla_get_sram_address fail`, `dsp_tensor_unfold bad memory type 1`). Bisected by compiling
+   backbone-only (no Resize), which loads and runs. Not an FP16 problem — a control FP16 compile of
+   the *vendor* graph loads fine (38.514 ms / 25.96 FPS, ≈2.4× slower than its INT8 build).
+4. **First open-compiled YOLO loadable on silicon**: yolov8n backbone, FP16 @640, Die 0 —
+   **4.5721 ms = 218.72 FPS**. 99 nodes / 27 Conv / **3.156 GFLOPs** (0 unresolved) ⇒ 0.69 TFLOP/s
+   = **13.8% of one die's FP16 peak**, versus the large INT8 YOLOv3's 41.5% of INT8 peak.
+   **Utilization does not transfer across size or precision; absolute latency does.**
+
+**Revised critical path**: the work is a **graph-normalization / island-splitting pass** — NPU conv
+islands joined by host/DSP glue for Resize, attention and the head — not a quest to reduce dispatch
+count. `bakeoff/cut_graph.py` is the first piece of it (and must prune unreachable nodes, or censuses
+inflate). Note this costs **YOLO26 one more blocker than YOLOv8**: its C2PSA attention must be moved
+off the NPU path or re-expressed before the trunk will compile at all.
 
 ### Phase A — Golden data on the RTX 3090 — **flash**
 - [x] Export opset-13 static ONNX for YOLO26n/s, both heads (`bakeoff/export_and_inventory.py`).

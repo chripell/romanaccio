@@ -1,0 +1,23 @@
+{
+  "src": "/run/host-wayland/simulator-ipc/yolo26_work/yolov8n_default_op13.onnx",
+  "out": "/run/host-wayland/simulator-ipc/yolo26_work/yolov8n_bb.onnx",
+  "cut_before": "/model.10/",
+  "nodes_kept": 99,
+  "nodes_removed": 1,
+  "nodes_pruned_unreachable": 133,
+  "removed_modules": {
+    "/model.10": 1
+  },
+  "new_outputs": [
+    {
+      "name": "/model.9/cv2/act/Mul_output_0",
+      "shape": [
+        1,
+        256,
+        20,
+        20
+      ]
+    }
+  ],
+  "new_output_elements": 102400
+}
